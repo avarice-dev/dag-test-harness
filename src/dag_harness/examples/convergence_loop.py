@@ -1,15 +1,11 @@
-"""Example 4: Bounded multi-step convergence loop (`loop_step`).
+"""Example 4. Bounded convergence with loop_step.
 
-Topology:
-  seed_environment
-   └──> converge_loop (max_iterations=3, inner DAG):
-          apply_state -> run_verification -> remediate (always_run, when any_failed)
-         └──> certify_result
-                └──> archive_report (always_run)
+  seed_environment --> converge_loop --> certify_result --> archive_report
+                            |
+                            +-- up to 3 iterations
+                                apply_state --> run_verification --> remediate
 
-Demonstrates a multi-step retry/remediation loop while keeping the outer DAG
-strictly acyclic. Converging on iteration 1 yields PASS; converging after
-remediation yields INFO; exhausting max_iterations yields FAIL.
+The loop returns PASS on first success, INFO on recovery and FAIL on exhaustion.
 """
 
 from __future__ import annotations

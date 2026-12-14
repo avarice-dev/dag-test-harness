@@ -2,7 +2,13 @@
 
 ## Define an importable factory
 
-In a project that has `dag-test-harness` installed, create an importable module such as `my_suite.py`. Its zero-argument factory should return a `GraphRunner`. Put per-run inputs in `ctx.params` and have each step declare the upstream results it uses.
+Install `dag-test-harness` in your project and make `my_suite.py` importable. The CLI calls `build_runner()` with no arguments.
+
+```text
+ctx.params["temperature"] --> probe -- JSON --> validate --> PASS or FAIL
+                                                   ^
+ctx.params["limit"] -------------------------------+
+```
 
 ```python
 import json
@@ -36,38 +42,49 @@ uv run dag-harness my_suite:build_runner --graph
 uv run dag-harness my_suite:build_runner --graph-after
 ```
 
-To pass parameters, put a JSON object such as `{"temperature": 48, "limit": 45}` in a file and add `--params path/to/params.json` to the run command. From Python, call `build_runner().run(params={"temperature": 48, "limit": 45})`.
+| Input | CLI or Python |
+|---|---|
+| JSON file containing `{"temperature":48,"limit":45}` | Add `--params path/to/params.json` to the run command |
+| Python dictionary | `build_runner().run(params={"temperature": 48, "limit": 45})` |
+
+Both inputs produce FAIL because 48 exceeds the limit of 45.
 
 ## Preview a larger suite with `--graph`
 
-The runnable [JSON suite](../src/dag_harness/examples/json_suite.py) composes two probe groups with distinct step IDs, each using an injected JSON-producing callable. Its validators consume the probe JSON, a bounded delivery loop depends on both validators, and an always-run summary collects available readings. Use its factory to try both graph modes without creating a module.
+The [bundled JSON suite](../src/dag_harness/examples/json_suite.py) uses the same probe group twice. Run it directly from this repository.
 
 ```sh
 uv run dag-harness dag_harness.examples.json_suite:build_runner --graph
 ```
 
+The CLI samples below use ASCII branch markers.
+
 ```text
 DAG (6 steps, 4 layers)
 =======================
 Layer 0 (roots) [parallel x2]
-  ├── east_probe  (produces=target,metrics)
-  │     feeds: east_validate
-  └── west_probe  (produces=target,metrics)
+  +-- east_probe  (produces=target,metrics)
+  |     feeds: east_validate
+  `-- west_probe  (produces=target,metrics)
         feeds: west_validate
 Layer 1 [parallel x2]
-  ├── east_validate  (produces=temperature; consumes=east_probe.metrics)
-  │     needs: east_probe | feeds: delivery, summary
-  └── west_validate  (produces=temperature; consumes=west_probe.metrics)
+  +-- east_validate  (produces=temperature; consumes=east_probe.metrics)
+  |     needs: east_probe | feeds: delivery, summary
+  `-- west_validate  (produces=temperature; consumes=west_probe.metrics)
         needs: west_probe | feeds: delivery, summary
 Layer 2
-  └── delivery  (gated; produces=iterations,converged,count)
+  `-- delivery  (gated; produces=iterations,converged,count)
         needs: east_validate, west_validate | feeds: summary
 Layer 3
-  └── summary  (always_run)
+  `-- summary  (always_run)
         needs: east_validate, west_validate, delivery
 ```
 
-`--graph` calls the factory to build the runner and exits before executing any step. Read each step's `needs` and `feeds` lines to trace its dependencies and dependents.
+| Graph label | Meaning |
+|---|---|
+| `needs` / `feeds` | Direct prerequisites / direct dependents |
+| `produces` / `consumes` | Declared output keys / required ancestor keys |
+| `parallel x2` | Two independent steps in this layer |
 
 ## Inspect the executed suite with `--graph-after`
 
@@ -76,7 +93,7 @@ uv run dag-harness dag_harness.examples.json_suite:build_runner \
   --workers 2 --artifacts artifacts --attempts --graph-after
 ```
 
-`--graph-after` prints the execution summary and then overlays final outcomes and durations on the topology. The delivery loop recovers on the second iteration and finishes with INFO. Run directory names, durations, and the order of concurrent steps in the summary vary.
+Delivery recovers on the second iteration. Durations, run directories and the order of concurrent steps vary.
 
 ```text
 Factory: dag_harness.examples.json_suite:build_runner | Overall: INFO
@@ -94,31 +111,47 @@ Artifacts: artifacts/run-example
 DAG (6 steps, 4 layers) | overall: INFO
 =======================================
 Layer 0 (roots) [parallel x2]
-  ├── [PASS] east_probe (0.5ms)  (produces=target,metrics)
-  │     feeds: east_validate
-  └── [PASS] west_probe (0.6ms)  (produces=target,metrics)
+  +-- [PASS] east_probe (0.5ms)  (produces=target,metrics)
+  |     feeds: east_validate
+  `-- [PASS] west_probe (0.6ms)  (produces=target,metrics)
         feeds: west_validate
 Layer 1 [parallel x2]
-  ├── [PASS] east_validate (0.7ms)  (produces=temperature; consumes=east_probe.metrics)
-  │     needs: east_probe | feeds: delivery, summary
-  └── [PASS] west_validate (0.7ms)  (produces=temperature; consumes=west_probe.metrics)
+  +-- [PASS] east_validate (0.7ms)  (produces=temperature; consumes=east_probe.metrics)
+  |     needs: east_probe | feeds: delivery, summary
+  `-- [PASS] west_validate (0.7ms)  (produces=temperature; consumes=west_probe.metrics)
         needs: west_probe | feeds: delivery, summary
 Layer 2
-  └── [INFO] delivery (0.3ms)  (gated; produces=iterations,converged,count)
+  `-- [INFO] delivery (0.3ms)  (gated; produces=iterations,converged,count)
         needs: east_validate, west_validate | feeds: summary
 Layer 3
-  └── [PASS] summary (0.4ms)  (always_run)
+  `-- [PASS] summary (0.4ms)  (always_run)
         needs: east_validate, west_validate, delivery
 ```
 
-The directory named on the `Artifacts` line contains the probe payloads that the validators read. For example, `east_probe.json` contains `{"target": "east", "metrics": {"temperature": 42}}`. See [inter-step JSON and exports](extensibility.md#4-inter-step-json-payloads-and-exports) for artifact and report behavior.
-
-Set `{"publish": false}` in a parameters file and run the same factory with `--params path/to/params.json --graph-after` to inspect a gate skip. The graph includes the structured skip reason alongside the dependency lines.
+### Follow a payload through the run
 
 ```text
-  └── [SKIPPED] delivery  (gated; produces=iterations,converged,count)
+east_probe.json --> east_validate.json --+
+                                         +--> summary.json
+west_probe.json --> west_validate.json --+
+```
+
+| File | Payload |
+|---|---|
+| `east_probe.json` | `{"target":"east","metrics":{"temperature":42}}` |
+| `east_validate.json` | `{"temperature":42}` |
+| `summary.json` | `{"temperatures":{"east":42,"west":48}}` |
+
+Find these files in the directory printed on the `Artifacts` line. [Inter-step JSON and exports](extensibility.md#4-inter-step-json-payloads-and-exports)
+
+### Inspect a gate skip
+
+Set `{"publish": false}` in a parameters file and add `--params path/to/params.json` to the annotated run.
+
+```text
+  `-- [SKIPPED] delivery  (gated; produces=iterations,converged,count)
         needs: east_validate, west_validate | feeds: summary
         skip: gate_false
 ```
 
-Use the [CLI reference](cli.md) for output options, or the [extension guide](extensibility.md) for data contracts, run events, and custom control flow.
+[CLI reference](cli.md) · [Extension guide](extensibility.md)

@@ -1,12 +1,15 @@
 # dag-test-harness
 
-Multi-stage test suites often accumulate ad-hoc flags, shared mutable state, and fragile `try/finally` blocks as branches, retries, and cleanup steps grow. `dag-test-harness` models each suite as a directed acyclic graph on Python's stdlib `graphlib.TopologicalSorter` with zero external runtime dependencies and `uv` project management.
+`dag-test-harness` runs Python test steps in dependency order using the standard library's `graphlib.TopologicalSorter`. It has no external runtime dependencies.
 
 [Build your own suite and view graph output](docs/your-own-suite.md) · [Bundled examples](docs/examples.md) · [CLI reference](docs/cli.md)
 
 ## Outcomes and Data Flow
 
-Each step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`, `ctx.data(id, key)`) and returns an immutable **StepResult** (`outcome`, `summary`, `data`).
+```text
+RunContext                  Step.run(ctx)              StepResult
+params + ancestor results  -------------->  outcome + summary + data
+```
 
 | Outcome | Blocks downstream? | Effect on `overall_outcome` | Typical use |
 |---|---|---|---|
@@ -17,6 +20,10 @@ Each step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`, 
 | `SKIPPED` | Propagates upstream failures, otherwise follows `skip_on_upstream_skip` | `SKIPPED` if all skipped | Gate returned `False` or upstream failed |
 
 ## Minimal Example
+
+```text
+probe -- ready --> check (gated) --> cleanup (always_run)
+```
 
 ```python
 from dag_harness import GraphRunner, Outcome, Step, StepResult

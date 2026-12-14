@@ -1,11 +1,14 @@
-"""Example 3: Multi-root parallel ingestion + multi-way join + quarantine fork.
+"""Example 3. Parallel ingestion, validation and quarantine.
 
-Topology:
-  fetch_orders    -> validate_orders ─┐
-  fetch_users     -> validate_users  ─┼─> join_and_enrich ─┬─> publish_warehouse
-  fetch_inventory ────────────────────┘                    └─> quarantine_batch (always_run, when any_failed)
-                                                                      │
-                                       cleanup_staging (always_run) <─┴─ (needs publish_warehouse, quarantine_batch)
+  fetch_orders --> validate_orders --+
+  fetch_users ---> validate_users ---+--> join_and_enrich
+  fetch_inventory -------------------+          |
+                                                |
+                     +--------------------------+
+                     v                          v
+             publish_warehouse           quarantine_batch
+                     |                          |
+                     +----> cleanup_staging <---+
 """
 
 from __future__ import annotations
