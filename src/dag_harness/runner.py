@@ -64,6 +64,7 @@ class GraphRunner:
         sorter.prepare()
 
         results: dict[str, StepResult] = {}
+        blocked_steps: set[str] = set()
         order: list[str] = []
 
         trace_file = trace_path.open("w", encoding="utf-8") if trace_path else None
@@ -72,22 +73,31 @@ class GraphRunner:
                 ready = sorter.get_ready()
                 if max_workers == 1 or len(ready) == 1:
                     for sid in ready:
-                        res = self._execute_step(self._steps[sid], RunContext(params, results))
+                        res, is_blocked = self._execute_step(
+                            self._steps[sid], RunContext(params, results), blocked_steps
+                        )
                         results[sid] = res
+                        if is_blocked:
+                            blocked_steps.add(sid)
                         order.append(sid)
                         self._write_trace(trace_file, sid, res)
                         sorter.done(sid)
                 else:
                     snapshot = RunContext(params, results).snapshot()
+                    blocked_snapshot = frozenset(blocked_steps)
                     with ThreadPoolExecutor(max_workers=min(max_workers, len(ready))) as pool:
                         futures = {
-                            pool.submit(self._execute_step, self._steps[sid], snapshot): sid
+                            pool.submit(
+                                self._execute_step, self._steps[sid], snapshot, blocked_snapshot
+                            ): sid
                             for sid in ready
                         }
                         for fut in as_completed(futures):
                             sid = futures[fut]
-                            res = fut.result()
+                            res, is_blocked = fut.result()
                             results[sid] = res
+                            if is_blocked:
+                                blocked_steps.add(sid)
                             order.append(sid)
                             self._write_trace(trace_file, sid, res)
                             sorter.done(sid)
@@ -97,23 +107,34 @@ class GraphRunner:
 
         return RunReport(results=results, execution_order=tuple(order))
 
-    def _execute_step(self, step: Step, ctx: RunContext) -> StepResult:
-        # 1. Upstream blocking/skip propagation
+    def _execute_step(
+        self,
+        step: Step,
+        ctx: RunContext,
+        blocked_steps: set[str] | frozenset[str],
+    ) -> tuple[StepResult, bool]:
+        # 1. Upstream blocking/skip propagation (transitive for failures, direct for gate skips)
         if not step.always_run:
-            blocked = [d for d in step.needs if ctx.outcome(d).is_blocking]
+            blocked = [d for d in step.needs if d in blocked_steps]
             if blocked:
-                return StepResult(
-                    outcome=Outcome.SKIPPED,
-                    summary=f"Skipped due to failed upstream: {', '.join(blocked)}",
-                    attempts=0,
+                return (
+                    StepResult(
+                        outcome=Outcome.SKIPPED,
+                        summary=f"Skipped due to failed upstream: {', '.join(blocked)}",
+                        attempts=0,
+                    ),
+                    True,
                 )
             if step.skip_on_upstream_skip:
                 skipped = [d for d in step.needs if ctx.outcome(d) == Outcome.SKIPPED]
                 if skipped:
-                    return StepResult(
-                        outcome=Outcome.SKIPPED,
-                        summary=f"Skipped due to skipped upstream: {', '.join(skipped)}",
-                        attempts=0,
+                    return (
+                        StepResult(
+                            outcome=Outcome.SKIPPED,
+                            summary=f"Skipped due to skipped upstream: {', '.join(skipped)}",
+                            attempts=0,
+                        ),
+                        False,
                     )
 
         # 2. Conditional gate predicate
@@ -121,16 +142,22 @@ class GraphRunner:
             try:
                 should_run = bool(step.when(ctx))
             except Exception as exc:  # noqa: BLE001 - convert arbitrary gate errors to ERROR outcome
-                return StepResult(
-                    outcome=Outcome.ERROR,
-                    summary=f"Gate predicate raised {type(exc).__name__}: {exc}",
-                    attempts=0,
+                return (
+                    StepResult(
+                        outcome=Outcome.ERROR,
+                        summary=f"Gate predicate raised {type(exc).__name__}: {exc}",
+                        attempts=0,
+                    ),
+                    True,
                 )
             if not should_run:
-                return StepResult(
-                    outcome=Outcome.SKIPPED,
-                    summary="Gate predicate returned False",
-                    attempts=0,
+                return (
+                    StepResult(
+                        outcome=Outcome.SKIPPED,
+                        summary="Gate predicate returned False",
+                        attempts=0,
+                    ),
+                    False,
                 )
 
         # 3. Execute with bounded retries on blocking outcomes
@@ -153,9 +180,9 @@ class GraphRunner:
                 duration_ms=elapsed_ms,
             )
             if not last_result.outcome.is_blocking:
-                return last_result
+                return last_result, False
         assert last_result is not None
-        return last_result
+        return last_result, True
 
     @staticmethod
     def _write_trace(fh: Any, step_id: str, res: StepResult) -> None:

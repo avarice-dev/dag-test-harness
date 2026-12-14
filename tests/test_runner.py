@@ -6,7 +6,11 @@ import unittest
 from pathlib import Path
 
 from dag_harness import GraphError, GraphRunner, Outcome, RunContext, Step, StepResult
-from dag_harness.sample import build_sample_runner
+from dag_harness.examples import (
+    build_data_runner,
+    build_device_runner,
+    build_release_runner,
+)
 
 
 class TestGraphValidation(unittest.TestCase):
@@ -77,7 +81,7 @@ class TestRunnerSemantics(unittest.TestCase):
         def flaky(_: RunContext) -> StepResult:
             calls["n"] += 1
             if calls["n"] < 2:
-                return StepResult(Outcome.FAIL, "transient hardware timeout")
+                return StepResult(Outcome.FAIL, "transient timeout")
             return StepResult(Outcome.PASS, "recovered")
 
         runner = GraphRunner([Step(id="boot", max_attempts=3, run=flaky)])
@@ -87,16 +91,16 @@ class TestRunnerSemantics(unittest.TestCase):
 
     def test_unhandled_exception_becomes_error_outcome(self) -> None:
         def explode(_: RunContext) -> StepResult:
-            raise RuntimeError("cable unplugged")
+            raise RuntimeError("connection lost")
 
         runner = GraphRunner([Step(id="probe", run=explode)])
         report = runner.run()
         self.assertEqual(report.results["probe"].outcome, Outcome.ERROR)
-        self.assertIn("cable unplugged", report.results["probe"].summary)
+        self.assertIn("connection lost", report.results["probe"].summary)
         self.assertEqual(report.overall_outcome, Outcome.ERROR)
 
     def test_jsonl_trace_written(self) -> None:
-        runner = build_sample_runner()
+        runner = build_device_runner()
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace.jsonl"
             report = runner.run(params={"current_os": "1.8", "target_os": "2.0"}, trace_path=trace)
@@ -105,9 +109,9 @@ class TestRunnerSemantics(unittest.TestCase):
             self.assertEqual(lines[0]["step_id"], "probe_device")
 
 
-class TestSamplePipeline(unittest.TestCase):
+class TestDeviceExample(unittest.TestCase):
     def test_upgrade_scenario(self) -> None:
-        report = build_sample_runner().run(params={"current_os": "1.8", "target_os": "2.0"})
+        report = build_device_runner().run(params={"current_os": "1.8", "target_os": "2.0"})
         self.assertEqual(report.overall_outcome, Outcome.PASS)
         self.assertEqual(report.results["upgrade_os"].outcome, Outcome.PASS)
         self.assertEqual(report.results["downgrade_os"].outcome, Outcome.SKIPPED)
@@ -115,7 +119,7 @@ class TestSamplePipeline(unittest.TestCase):
         self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
 
     def test_downgrade_fallback_surfaces_info_and_collects_diagnostics(self) -> None:
-        report = build_sample_runner().run(
+        report = build_device_runner().run(
             params={"current_os": "2.2", "target_os": "2.0", "downgrade_fallback": True},
             max_workers=2,
         )
@@ -126,7 +130,7 @@ class TestSamplePipeline(unittest.TestCase):
         self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
 
     def test_functional_failure_collects_diagnostics_and_tears_down(self) -> None:
-        report = build_sample_runner().run(
+        report = build_device_runner().run(
             params={"current_os": "2.0", "target_os": "2.0", "simulate_fail": True},
             max_workers=2,
         )
@@ -134,6 +138,56 @@ class TestSamplePipeline(unittest.TestCase):
         self.assertEqual(report.results["check_functional"].outcome, Outcome.FAIL)
         self.assertEqual(report.results["collect_diagnostics"].outcome, Outcome.PASS)
         self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
+
+
+class TestReleaseExample(unittest.TestCase):
+    def test_advisory_does_not_block_build_or_deploy(self) -> None:
+        report = build_release_runner().run(
+            params={"ref": "v2.4.1", "deploy_staging": True, "low_sev_advisory": True},
+            max_workers=3,
+        )
+        self.assertEqual(report.overall_outcome, Outcome.INFO)
+        self.assertEqual(report.results["security_scan"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["build_artifact"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["smoke_test"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["publish_summary"].data["reported_status"], "INFO")
+
+    def test_dry_run_skips_deploy_and_propagates_skip_to_smoke_test(self) -> None:
+        report = build_release_runner().run(params={"ref": "pr-412", "deploy_staging": False})
+        self.assertEqual(report.overall_outcome, Outcome.PASS)
+        self.assertEqual(report.results["deploy_staging"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["smoke_test"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["publish_summary"].outcome, Outcome.PASS)
+
+    def test_integration_failure_blocks_build_but_publishes_summary(self) -> None:
+        report = build_release_runner().run(
+            params={"ref": "v2.4.2", "deploy_staging": True, "integration_fail": True},
+        )
+        self.assertEqual(report.overall_outcome, Outcome.FAIL)
+        self.assertEqual(report.results["build_artifact"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["publish_summary"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["publish_summary"].data["reported_status"], "FAILED")
+
+
+class TestDataExample(unittest.TestCase):
+    def test_drift_and_backfill_publish_with_info(self) -> None:
+        report = build_data_runner().run(
+            params={"batch_id": "2026-12-13", "missing_rows": 15, "drift_score": 0.14},
+            max_workers=2,
+        )
+        self.assertEqual(report.overall_outcome, Outcome.INFO)
+        self.assertEqual(report.results["backfill_missing"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["check_distribution"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["publish_dataset"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["cleanup_staging"].outcome, Outcome.PASS)
+
+    def test_schema_failure_blocks_publish_but_cleans_up_staging(self) -> None:
+        report = build_data_runner().run(
+            params={"batch_id": "2026-12-13", "schema_invalid": True},
+        )
+        self.assertEqual(report.overall_outcome, Outcome.FAIL)
+        self.assertEqual(report.results["publish_dataset"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["cleanup_staging"].outcome, Outcome.PASS)
 
 
 if __name__ == "__main__":

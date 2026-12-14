@@ -2,46 +2,48 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .examples import (
+    DATA_SCENARIOS,
+    DEVICE_SCENARIOS,
+    RELEASE_SCENARIOS,
+    build_data_runner,
+    build_device_runner,
+    build_release_runner,
+)
 from .models import Outcome
-from .sample import build_sample_runner
+from .runner import GraphRunner
 
-SCENARIOS: dict[str, dict[str, Any]] = {
-    "happy": {"current_os": "2.0", "target_os": "2.0", "software_version": "1.4.0"},
-    "upgrade": {"current_os": "1.8", "target_os": "2.0", "software_version": "1.4.0"},
-    "downgrade": {
-        "current_os": "2.2",
-        "target_os": "2.0",
-        "software_version": "1.4.0",
-        "downgrade_fallback": True,
-    },
-    "info": {
-        "current_os": "2.0",
-        "target_os": "2.0",
-        "software_version": "1.4.0",
-        "simulate_info": True,
-    },
-    "fail": {
-        "current_os": "1.8",
-        "target_os": "2.0",
-        "software_version": "1.4.0",
-        "simulate_fail": True,
-    },
+EXAMPLES: dict[str, tuple[Callable[[], GraphRunner], dict[str, dict[str, Any]], str]] = {
+    "device": (build_device_runner, DEVICE_SCENARIOS, "upgrade"),
+    "release": (build_release_runner, RELEASE_SCENARIOS, "advisory"),
+    "data": (build_data_runner, DATA_SCENARIOS, "drift"),
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="dag-harness",
-        description="Run the sample graphlib-based hardware/software DAG test pipeline.",
+        description="Run example graphlib-based DAG test pipelines.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List available examples and scenarios and exit",
+    )
+    parser.add_argument(
+        "--example",
+        choices=sorted(EXAMPLES),
+        default="device",
+        help="Example pipeline to run (default: device)",
     )
     parser.add_argument(
         "--scenario",
-        choices=sorted(SCENARIOS),
-        default="upgrade",
-        help="Preset scenario to simulate (default: upgrade)",
+        default=None,
+        help="Preset scenario for the selected example (defaults to each example's showcase scenario)",
     )
     parser.add_argument(
         "--workers",
@@ -57,19 +59,39 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    runner = build_sample_runner()
+    if args.list:
+        for name in sorted(EXAMPLES):
+            _, scenarios, default_sc = EXAMPLES[name]
+            sc_list = ", ".join(
+                f"{k}*" if k == default_sc else k for k in sorted(scenarios)
+            )
+            print(f"  {name:<10} scenarios: {sc_list}")
+        return 0
+
+    builder, scenarios, default_scenario = EXAMPLES[args.example]
+    scenario_name = args.scenario or default_scenario
+    if scenario_name not in scenarios:
+        valid = ", ".join(sorted(scenarios))
+        parser.error(
+            f"unknown scenario {scenario_name!r} for example {args.example!r} (choose from: {valid})"
+        )
+
+    runner = builder()
     report = runner.run(
-        params=SCENARIOS[args.scenario],
+        params=scenarios[scenario_name],
         max_workers=args.workers,
         trace_path=args.trace,
     )
 
-    print(f"Scenario: {args.scenario} | Overall: {report.overall_outcome.value.upper()}")
-    print("-" * 78)
+    print(
+        f"Example: {args.example} | Scenario: {scenario_name} | "
+        f"Overall: {report.overall_outcome.value.upper()}"
+    )
+    print("-" * 82)
     for sid in report.execution_order:
         res = report.results[sid]
         print(f"  {sid:<22} {res.outcome.value.upper():<8} {res.summary}")
-    print("-" * 78)
+    print("-" * 82)
 
     if report.overall_outcome in (Outcome.FAIL, Outcome.ERROR):
         return 1

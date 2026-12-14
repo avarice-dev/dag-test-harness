@@ -1,19 +1,38 @@
-"""General sample pipeline: testing a software package against a target device.
+"""Example 1: Hardware/OS validation pipeline.
 
-Demonstrates:
-- Probing device state to decide whether an OS upgrade, downgrade, or no-op is needed
-- Conditional branching (`when` gates)
-- Bounded retries (`max_attempts`) for flaky hardware/boot steps
-- Parallel independent checks (`check_functional` + `check_telemetry`)
-- `PASS` / `INFO` / `FAIL` outcomes (`INFO` does not block downstream checks, but
-  triggers diagnostics and surfaces in the final report)
-- `always_run=True` teardown/restore that runs even after upstream failures
+Demonstrates conditional OS upgrade/downgrade branching, parallel functional
+and telemetry checks, INFO outcomes on fallback paths, and always-run teardown.
 """
 
 from __future__ import annotations
 
-from .models import Outcome, RunContext, Step, StepResult
-from .runner import GraphRunner
+from typing import Any
+
+from ..models import Outcome, RunContext, Step, StepResult
+from ..runner import GraphRunner
+
+DEVICE_SCENARIOS: dict[str, dict[str, Any]] = {
+    "happy": {"current_os": "2.0", "target_os": "2.0", "software_version": "1.4.0"},
+    "upgrade": {"current_os": "1.8", "target_os": "2.0", "software_version": "1.4.0"},
+    "downgrade": {
+        "current_os": "2.2",
+        "target_os": "2.0",
+        "software_version": "1.4.0",
+        "downgrade_fallback": True,
+    },
+    "info": {
+        "current_os": "2.0",
+        "target_os": "2.0",
+        "software_version": "1.4.0",
+        "simulate_info": True,
+    },
+    "fail": {
+        "current_os": "1.8",
+        "target_os": "2.0",
+        "software_version": "1.4.0",
+        "simulate_fail": True,
+    },
+}
 
 
 def _parse_version(v: str) -> tuple[int, ...]:
@@ -24,14 +43,7 @@ def probe_device(ctx: RunContext) -> StepResult:
     current_os = str(ctx.params.get("current_os", "2.0"))
     target_os = str(ctx.params.get("target_os", "2.0"))
     cur, tgt = _parse_version(current_os), _parse_version(target_os)
-
-    if cur < tgt:
-        action = "upgrade"
-    elif cur > tgt:
-        action = "downgrade"
-    else:
-        action = "none"
-
+    action = "upgrade" if cur < tgt else ("downgrade" if cur > tgt else "none")
     return StepResult(
         outcome=Outcome.PASS,
         summary=f"Device online (os={current_os}, target={target_os}, action={action})",
@@ -50,7 +62,6 @@ def upgrade_os(ctx: RunContext) -> StepResult:
 
 def downgrade_os(ctx: RunContext) -> StepResult:
     target_os = ctx.data("probe_device", "target_os")
-    # Example of INFO: downgrade succeeded, but required a fallback reset path.
     if ctx.params.get("downgrade_fallback"):
         return StepResult(
             outcome=Outcome.INFO,
@@ -98,7 +109,7 @@ def check_functional(ctx: RunContext) -> StepResult:
     if ctx.params.get("simulate_fail"):
         return StepResult(
             outcome=Outcome.FAIL,
-            summary="Functional check failed: unexpected response from device under test",
+            summary="Functional check failed: unexpected response from target",
             data={"failed_checks": 1},
         )
     return StepResult(
@@ -123,28 +134,23 @@ def check_telemetry(ctx: RunContext) -> StepResult:
 
 
 def collect_diagnostics(ctx: RunContext) -> StepResult:
-    reasons = []
-    if ctx.any_failed():
-        reasons.append("failure")
-    if ctx.any_info():
-        reasons.append("info")
+    reasons = [label for label, flag in (("failure", ctx.any_failed()), ("info", ctx.any_info())) if flag]
     return StepResult(
         outcome=Outcome.PASS,
-        summary=f"Collected device diagnostics bundle ({', '.join(reasons)})",
+        summary=f"Collected diagnostics bundle ({', '.join(reasons)})",
         data={"bundle_collected": True},
     )
 
 
-def teardown_device(ctx: RunContext) -> StepResult:
+def teardown_device(_: RunContext) -> StepResult:
     return StepResult(
         outcome=Outcome.PASS,
         summary="Restored device to clean baseline state",
     )
 
 
-def build_sample_runner() -> GraphRunner:
-    """Build the sample hardware/software validation DAG."""
-    steps = [
+def build_device_runner() -> GraphRunner:
+    return GraphRunner([
         Step(id="probe_device", run=probe_device),
         Step(
             id="upgrade_os",
@@ -166,21 +172,9 @@ def build_sample_runner() -> GraphRunner:
             max_attempts=2,
             run=verify_os_ready,
         ),
-        Step(
-            id="deploy_software",
-            needs=("verify_os_ready",),
-            run=deploy_software,
-        ),
-        Step(
-            id="check_functional",
-            needs=("deploy_software",),
-            run=check_functional,
-        ),
-        Step(
-            id="check_telemetry",
-            needs=("deploy_software",),
-            run=check_telemetry,
-        ),
+        Step(id="deploy_software", needs=("verify_os_ready",), run=deploy_software),
+        Step(id="check_functional", needs=("deploy_software",), run=check_functional),
+        Step(id="check_telemetry", needs=("deploy_software",), run=check_telemetry),
         Step(
             id="collect_diagnostics",
             needs=("check_functional", "check_telemetry"),
@@ -194,5 +188,4 @@ def build_sample_runner() -> GraphRunner:
             always_run=True,
             run=teardown_device,
         ),
-    ]
-    return GraphRunner(steps)
+    ])
