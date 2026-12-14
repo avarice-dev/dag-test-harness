@@ -32,8 +32,8 @@ def build_runner() -> GraphRunner:
 With `my_suite` on the project's import path, preview the topology or run it with an annotated graph.
 
 ```sh
-uv run dag-harness --factory my_suite:build_runner --graph
-uv run dag-harness --factory my_suite:build_runner --graph-after
+uv run dag-harness my_suite:build_runner --graph
+uv run dag-harness my_suite:build_runner --graph-after
 ```
 
 To pass parameters, put a JSON object such as `{"temperature": 48, "limit": 45}` in a file and add `--params path/to/params.json` to the run command. From Python, call `build_runner().run(params={"temperature": 48, "limit": 45})`.
@@ -43,7 +43,7 @@ To pass parameters, put a JSON object such as `{"temperature": 48, "limit": 45}`
 The runnable [JSON suite](../src/dag_harness/examples/json_suite.py) composes two probe groups with distinct step IDs, each using an injected JSON-producing callable. Its validators consume the probe JSON, a bounded delivery loop depends on both validators, and an always-run summary collects available readings. Use its factory to try both graph modes without creating a module.
 
 ```sh
-uv run dag-harness --factory dag_harness.examples.json_suite:build_runner --graph
+uv run dag-harness dag_harness.examples.json_suite:build_runner --graph
 ```
 
 ```text
@@ -72,8 +72,8 @@ Layer 3
 ## Inspect the executed suite with `--graph-after`
 
 ```sh
-uv run dag-harness --factory dag_harness.examples.json_suite:build_runner \
-  --workers 2 --context-scope ancestors --artifacts artifacts --attempts --graph-after
+uv run dag-harness dag_harness.examples.json_suite:build_runner \
+  --workers 2 --artifacts artifacts --attempts --graph-after
 ```
 
 `--graph-after` prints the execution summary and then overlays final outcomes and durations on the topology. The delivery loop recovers on the second iteration and finishes with INFO. Run directory names, durations, and the order of concurrent steps in the summary vary.
@@ -121,4 +121,4 @@ Set `{"publish": false}` in a parameters file and run the same factory with `--p
         skip: gate_false
 ```
 
-Use the [CLI reference](cli.md) for output options, or the [extension guide](extensibility.md) for data contracts, observers, and custom control flow.
+Use the [CLI reference](cli.md) for output options, or the [extension guide](extensibility.md) for data contracts, run events, and custom control flow.

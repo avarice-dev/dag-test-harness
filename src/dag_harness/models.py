@@ -7,10 +7,10 @@ from enum import Enum
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 REPORT_SCHEMA_VERSION = "2"
-ContextScope = Literal["completed", "ancestors"]
+EventKind = Literal["step_started", "attempt_finished", "step_finished"]
 
 
 class Outcome(str, Enum):
@@ -47,34 +47,40 @@ class SkipReason:
 
 @dataclass(frozen=True)
 class RunEvent:
-    """An attempt or nested step completion within a run."""
+    """A step lifecycle event. Only step_finished carries the final result."""
 
-    kind: Literal["attempt_finished", "nested_step_finished"]
+    kind: EventKind
     step_path: tuple[str, ...]
-    loop_iterations: tuple[int, ...]
-    outcome: Outcome
-    summary: str
-    duration_ms: float
+    loop_iterations: tuple[int, ...] = ()
+    outcome: Outcome | None = None
+    summary: str = ""
+    duration_ms: float | None = None
     attempt: int | None = None
+    result: StepResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        record = {
+        record: dict[str, Any] = {
             "kind": self.kind,
             "step_path": list(self.step_path),
             "loop_iterations": list(self.loop_iterations),
-            "outcome": self.outcome.value,
-            "summary": self.summary,
-            "duration_ms": round(self.duration_ms, 2),
         }
+        if self.outcome is not None:
+            record["outcome"] = self.outcome.value
+        if self.kind != "step_started" or self.summary:
+            record["summary"] = self.summary
+        if self.duration_ms is not None:
+            record["duration_ms"] = round(self.duration_ms, 2)
         if self.attempt is not None:
             record["attempt"] = self.attempt
         return record
 
 
+EventHandler = Callable[[RunEvent], None]
+
+
 @dataclass(frozen=True)
 class _RunFrame:
-    scope: ContextScope = "completed"
-    emit: Callable[[RunEvent], None] | None = None
+    emit: EventHandler | None = None
     loop_path: tuple[str, ...] = ()
     loop_iterations: tuple[int, ...] = ()
 
@@ -129,6 +135,7 @@ class StepResult:
 class _CompletedStep:
     result: StepResult
     dependencies: Mapping[str, _CompletedStep]
+    blocks_downstream: bool
 
 
 class _AncestorResults(Mapping[str, StepResult]):
@@ -188,7 +195,7 @@ class RunContext:
 
     def artifact_path(self, step_id: str) -> Path | None:
         """Return the persisted JSON artifact path for `step_id`, if artifact_dir is set."""
-        if self._frame.scope == "ancestors" and not self.has_result(step_id):
+        if not self.has_result(step_id):
             return None
         return self._artifact_path(step_id)
 
@@ -255,14 +262,6 @@ class Step:
     produces: tuple[str, ...] = ()
     # Data contract: (upstream_step_id, key) pairs this step expects from ancestors.
     consumes: tuple[tuple[str, str], ...] = ()
-
-
-class RunObserver(Protocol):
-    """Extension hook for live progress, metrics, or custom persistence."""
-
-    def on_step_start(self, step: Step) -> None: ...
-
-    def on_step_end(self, step: Step, result: StepResult) -> None: ...
 
 
 @dataclass(frozen=True)

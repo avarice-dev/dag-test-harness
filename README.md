@@ -14,7 +14,7 @@ Each step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`, 
 | `INFO` | No | `INFO` (unless `FAIL`/`ERROR`) | Non-fatal advisory, fallback path, or healed retry |
 | `FAIL` | Yes (transitive) | `FAIL` (unless `ERROR`) | Hard test or assertion failure |
 | `ERROR` | Yes (transitive) | `ERROR` | Unhandled exception or contract violation |
-| `SKIPPED` | Only with `skip_on_upstream_skip=True` | `SKIPPED` if all skipped | Gate returned `False` or upstream failed |
+| `SKIPPED` | Propagates upstream failures, otherwise follows `skip_on_upstream_skip` | `SKIPPED` if all skipped | Gate returned `False` or upstream failed |
 
 ## Minimal Example
 
@@ -49,21 +49,26 @@ print(report.overall_outcome)  # Outcome.INFO
 ## Quick Start
 
 ```bash
-uv run dag-harness --example data
+uv run dag-harness dag_harness.examples.json_suite:build_runner --graph-after
 uv run python -m unittest discover -s tests -v
 ```
+
+## Scope and Non-Goals
+
+The harness schedules Python steps in one process. Suites supply their own integrations and execution policies. See the [extension guide](docs/extensibility.md#non-goals) for the full scope.
 
 ## Repository Layout
 
 | Path | Purpose |
 |---|---|
-| [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunObserver`, `RunReport` |
+| [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunEvent`, `SkipReason`, `RunReport` |
 | [`src/dag_harness/runner.py`](src/dag_harness/runner.py) | `GraphRunner`, `GraphError`, `JsonlTraceObserver`, `loop_step` |
+| [`src/dag_harness/_artifacts.py`](src/dag_harness/_artifacts.py) | Artifact naming and atomic publication |
 | [`src/dag_harness/render.py`](src/dag_harness/render.py) | `render_graph` terminal DAG renderer (static or with `RunReport`) |
-| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Four reference DAG topologies (`device`, `release`, `data`, `convergence`) |
+| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Reference pipelines and the JSON suite |
 | [`src/dag_harness/cli.py`](src/dag_harness/cli.py) | `dag-harness` CLI entrypoint |
 | [`docs/README.md`](docs/README.md) | Documentation index and starting orientation |
-| [`tests/test_runner.py`](tests/test_runner.py) | `unittest` suite |
+| [`tests/`](tests/) | `unittest` suite |
 
 ## License
 

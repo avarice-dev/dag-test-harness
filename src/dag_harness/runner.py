@@ -4,23 +4,22 @@ import json
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
-from contextlib import ExitStack
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from tempfile import mkdtemp
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, Self, TextIO
 
 from ._artifacts import artifact_names, publish_artifact
 from .models import (
-    ContextScope,
+    EventHandler,
     Outcome,
     RunContext,
     RunEvent,
-    RunObserver,
     RunReport,
     SkipReason,
     Step,
@@ -37,39 +36,42 @@ class GraphError(ValueError):
 
 
 class JsonlTraceObserver:
-    """Built-in RunObserver that appends one JSON line per completed step."""
+    """Write one JSON line per completed top-level step."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
-        self._fh: Any = None
+        self._fh: TextIO | None = None
 
     def __enter__(self) -> Self:
         self._fh = self._path.open("w", encoding="utf-8")
         return self
 
     def __exit__(self, *_: object) -> None:
-        if self._fh is not None:
-            self._fh.close()
-            self._fh = None
+        self.close()
 
-    def on_step_start(self, step: Step) -> None:
-        return None
-
-    def on_step_end(self, step: Step, result: StepResult) -> None:
-        if self._fh is None:
-            return
-        record = {"step_id": step.id, **result.to_dict()}
+    def close(self) -> None:
         with self._lock:
-            self._fh.write(json.dumps(record) + "\n")
-            self._fh.flush()
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+
+    def __call__(self, event: RunEvent) -> None:
+        if event.kind != "step_finished" or len(event.step_path) != 1:
+            return
+        assert event.result is not None
+        record = {"step_id": event.step_path[0], **event.result.to_dict()}
+        with self._lock:
+            if self._fh is not None:
+                self._fh.write(json.dumps(record) + "\n")
+                self._fh.flush()
 
 
 class _RunEvents:
     def __init__(
-        self, callback: Callable[[RunEvent], None] | None, include_attempts: bool
+        self, callback: EventHandler | None, trace: JsonlTraceObserver | None, include_attempts: bool
     ) -> None:
-        self.callback = callback
+        self.handlers = tuple(handler for handler in (trace, callback) if handler is not None)
         self.history: list[RunEvent] | None = [] if include_attempts else None
         self.error: Exception | None = None
         self.lock = threading.Lock()
@@ -78,15 +80,16 @@ class _RunEvents:
         with self.lock:
             if self.history is not None and event.kind == "attempt_finished":
                 self.history.append(event)
-            callback = self.callback
-        if callback is not None:
+            handlers = self.handlers
+        for handler in handlers:
             try:
-                callback(event)
+                handler(event)
             except Exception as exc:
+                # Let cleanup and the other handler finish before surfacing the error.
                 with self.lock:
                     if self.error is None:
                         self.error = exc
-                        self.callback = None
+                    self.handlers = tuple(h for h in self.handlers if h is not handler)
 
 
 class GraphRunner:
@@ -191,38 +194,29 @@ class GraphRunner:
         max_workers: int = 1,
         trace_path: Path | None = None,
         artifact_dir: Path | None = None,
-        observers: Sequence[RunObserver] = (),
-        on_event: Callable[[RunEvent], None] | None = None,
+        on_event: EventHandler | None = None,
         include_attempts: bool = False,
-        context_scope: ContextScope = "completed",
     ) -> RunReport:
-        """Execute the DAG, optionally recording events and run-scoped artifacts.
-
-        With multiple workers, ancestor scope releases dependents as their own
-        prerequisites finish. Completed scope preserves the original batch behavior.
-        """
+        """Run steps with their ancestor results and optional synchronous lifecycle events."""
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
-        if context_scope not in ("completed", "ancestors"):
-            raise ValueError("context_scope must be 'completed' or 'ancestors'")
+        if on_event is not None and not callable(on_event):
+            raise TypeError("on_event must be callable")
         if artifact_dir is not None:
             artifact_dir.mkdir(parents=True, exist_ok=True)
             artifact_dir = Path(mkdtemp(prefix="run-", dir=artifact_dir))
 
-        events = _RunEvents(on_event, include_attempts) if on_event is not None or include_attempts else None
-        frame = _RunFrame(scope=context_scope, emit=events.emit if events is not None else None)
-        with ExitStack() as stack:
-            active_observers = list(observers)
-            if trace_path is not None:
-                active_observers.append(stack.enter_context(JsonlTraceObserver(trace_path)))
-            report = self._run(
-                params, max_workers, frame, artifact_dir=artifact_dir, observers=active_observers
-            )
-        if events is not None:
-            if events.error is not None:
-                raise events.error
-            if events.history is not None:
-                report = replace(report, attempt_history=tuple(events.history))
+        if on_event is None and trace_path is None and not include_attempts:
+            return self._run(params, max_workers, _RunFrame(), artifact_dir)
+
+        trace_context = JsonlTraceObserver(trace_path) if trace_path is not None else nullcontext()
+        with trace_context as trace:
+            events = _RunEvents(on_event, trace, include_attempts)
+            report = self._run(params, max_workers, _RunFrame(emit=events.emit), artifact_dir)
+        if events.error is not None:
+            raise events.error
+        if events.history is not None:
+            report = replace(report, attempt_history=tuple(events.history))
         return report
 
     def _run(
@@ -230,106 +224,65 @@ class GraphRunner:
         params: Mapping[str, Any] | None,
         max_workers: int,
         frame: _RunFrame,
-        *,
         artifact_dir: Path | None = None,
-        observers: Sequence[RunObserver] = (),
     ) -> RunReport:
-        if max_workers < 1:
-            raise ValueError("max_workers must be >= 1")
         sorter = self._build_sorter()
         sorter.prepare()
-        results: dict[str, StepResult] = {}
         completed: dict[str, _CompletedStep] = {}
-        blocked_steps: set[str] = set()
-        order: list[str] = []
         filenames = artifact_names(self._steps) if artifact_dir is not None else None
 
-        def context(step_id: str | None = None) -> RunContext:
-            visible: Mapping[str, StepResult] = results
-            if frame.scope == "ancestors":
-                assert step_id is not None
-                visible = _AncestorResults({
-                    dep: completed[dep] for dep in self._steps[step_id].needs
-                })
-            return RunContext(
-                params, visible, artifact_dir, _artifact_names=filenames, _frame=frame
+        def dependencies(sid: str) -> dict[str, _CompletedStep]:
+            return {dep: completed[dep] for dep in self._steps[sid].needs}
+
+        def execute(sid: str, upstream: Mapping[str, _CompletedStep]) -> _CompletedStep:
+            ctx = RunContext(
+                params, _AncestorResults(upstream), artifact_dir,
+                _artifact_names=filenames, _frame=frame,
             )
+            if frame.emit is not None:
+                frame.emit(RunEvent("step_started", (*frame.loop_path, sid), frame.loop_iterations))
+            result, blocked = self._step_result(self._steps[sid], ctx, upstream)
+            if frame.emit is not None:
+                frame.emit(RunEvent(
+                    "step_finished", (*frame.loop_path, sid), frame.loop_iterations,
+                    outcome=result.outcome, summary=result.summary,
+                    duration_ms=result.duration_ms, result=result,
+                ))
+            return _CompletedStep(result, upstream, blocked)
 
-        def finish(step: Step, execution: tuple[StepResult, bool]) -> None:
-            result, is_blocked = execution
-            results[step.id] = result
-            if frame.scope == "ancestors":
-                completed[step.id] = _CompletedStep(
-                    result, {dep: completed[dep] for dep in step.needs}
-                )
-            if is_blocked:
-                blocked_steps.add(step.id)
-            order.append(step.id)
-            self._notify_end(observers, step, result)
-            sorter.done(step.id)
-
-        if frame.scope == "ancestors" and max_workers > 1:
+        if max_workers == 1:
+            while sorter.is_active():
+                for sid in sorter.get_ready():
+                    completed[sid] = execute(sid, dependencies(sid))
+                    sorter.done(sid)
+        else:
             ready = deque(sorter.get_ready())
-            pending: dict[Future[tuple[StepResult, bool]], Step] = {}
+            pending: dict[Future[_CompletedStep], str] = {}
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 while ready or pending:
                     while ready and len(pending) < max_workers:
-                        step = self._steps[ready.popleft()]
-                        self._notify_start(observers, step)
-                        blocked = frozenset(dep for dep in step.needs if dep in blocked_steps)
-                        future = pool.submit(self._execute_step, step, context(step.id), blocked)
-                        pending[future] = step
+                        sid = ready.popleft()
+                        future = pool.submit(execute, sid, dependencies(sid))
+                        pending[future] = sid
                     done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in done:
-                        finish(pending.pop(future), future.result())
+                        sid = pending.pop(future)
+                        completed[sid] = future.result()
+                        sorter.done(sid)
                     ready.extend(sorter.get_ready())
-        else:
-            while sorter.is_active():
-                batch = sorter.get_ready()
-                if max_workers == 1 or len(batch) == 1:
-                    for sid in batch:
-                        step = self._steps[sid]
-                        self._notify_start(observers, step)
-                        finish(step, self._execute_step(step, context(sid), blocked_steps))
-                else:
-                    snapshot = context()
-                    blocked_snapshot = frozenset(blocked_steps)
-                    with ThreadPoolExecutor(max_workers=min(max_workers, len(batch))) as pool:
-                        futures = {}
-                        for sid in batch:
-                            step = self._steps[sid]
-                            self._notify_start(observers, step)
-                            future = pool.submit(self._execute_step, step, snapshot, blocked_snapshot)
-                            futures[future] = step
-                        for future in as_completed(futures):
-                            finish(futures[future], future.result())
 
-        return RunReport(results=results, execution_order=tuple(order), artifact_dir=artifact_dir)
+        results = {sid: step.result for sid, step in completed.items()}
+        return RunReport(results, tuple(results), artifact_dir=artifact_dir)
 
-    def _execute_step(
-        self,
-        step: Step,
-        ctx: RunContext,
-        blocked_steps: set[str] | frozenset[str],
-    ) -> tuple[StepResult, bool]:
-        result, is_blocked = self._step_result(step, ctx, blocked_steps)
-        frame = ctx._frame
-        if frame.emit is not None and frame.loop_path:
-            frame.emit(RunEvent(
-                "nested_step_finished", (*frame.loop_path, step.id), frame.loop_iterations,
-                result.outcome, result.summary, result.duration_ms,
-            ))
-        return result, is_blocked
-
+    @staticmethod
     def _step_result(
-        self,
         step: Step,
         ctx: RunContext,
-        blocked_steps: set[str] | frozenset[str],
+        upstream: Mapping[str, _CompletedStep],
     ) -> tuple[StepResult, bool]:
         # 1. Upstream blocking/skip propagation (transitive for failures, direct for gate skips)
         if not step.always_run:
-            blocked = [d for d in step.needs if d in blocked_steps]
+            blocked = [dep for dep in step.needs if upstream[dep].blocks_downstream]
             if blocked:
                 return (
                     StepResult(
@@ -405,11 +358,13 @@ class GraphRunner:
                 except (TypeError, ValueError, RecursionError) as exc:
                     result = StepResult(Outcome.ERROR, f"JSON artifact serialization failed: {exc}")
 
+            if result.outcome == Outcome.SKIPPED and result.skip_reason is None:
+                result = replace(result, skip_reason=SkipReason("step_skipped"))
             if frame.emit is not None:
                 frame.emit(RunEvent(
                     "attempt_finished", (*frame.loop_path, step.id), frame.loop_iterations,
-                    result.outcome, result.summary, (time.perf_counter() - attempt_started) * 1000,
-                    attempt,
+                    outcome=result.outcome, summary=result.summary,
+                    duration_ms=(time.perf_counter() - attempt_started) * 1000, attempt=attempt,
                 ))
             if not result.outcome.is_blocking or attempt == step.max_attempts:
                 break
@@ -423,16 +378,6 @@ class GraphRunner:
         elapsed_ms = (time.perf_counter() - start) * 1000
         final = replace(result, attempts=attempt, duration_ms=elapsed_ms)
         return final, final.outcome.is_blocking
-
-    @staticmethod
-    def _notify_start(observers: Sequence[RunObserver], step: Step) -> None:
-        for obs in observers:
-            obs.on_step_start(step)
-
-    @staticmethod
-    def _notify_end(observers: Sequence[RunObserver], step: Step, result: StepResult) -> None:
-        for obs in observers:
-            obs.on_step_end(step, result)
 
 
 def loop_step(
@@ -454,6 +399,8 @@ def loop_step(
     `ctx.params`, along with the outer run's params. Stops early when `until(report)`
     returns True (default: `not report.overall_outcome.is_blocking`).
     """
+    if max_workers < 1:
+        raise ValueError("max_workers must be >= 1")
     if max_iterations < 1:
         raise GraphError(f"Loop step {id!r}: max_iterations must be >= 1")
     inner_runner = GraphRunner(body)
@@ -470,12 +417,13 @@ def loop_step(
                 "max_iterations": max_iterations,
                 "prev_report": last_report,
             }
-            frame = ctx._frame
-            inner_frame = replace(
-                frame,
-                loop_path=(*frame.loop_path, id),
-                loop_iterations=(*frame.loop_iterations, iteration),
-            )
+            inner_frame = ctx._frame
+            if inner_frame.emit is not None:
+                inner_frame = replace(
+                    inner_frame,
+                    loop_path=(*inner_frame.loop_path, id),
+                    loop_iterations=(*inner_frame.loop_iterations, iteration),
+                )
             report = inner_runner._run(iter_params, max_workers, inner_frame)
             last_report = report
             history.append({"iteration": iteration, **report.to_dict()})

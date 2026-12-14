@@ -82,25 +82,28 @@ class TestContractsObserversAndJson(unittest.TestCase):
         self.assertEqual(report.results["consumer"].outcome, Outcome.SKIPPED)
         self.assertEqual(report.overall_outcome, Outcome.ERROR)
 
-    def test_custom_observer_receives_start_and_end_events(self) -> None:
-        events: list[tuple[str, str]] = []
-
-        class Recorder:
-            def on_step_start(self, step: Step) -> None:
-                events.append(("start", step.id))
-
-            def on_step_end(self, step: Step, result: StepResult) -> None:
-                events.append(("end", f"{step.id}:{result.outcome.value}"))
-
+    def test_step_lifecycle(self) -> None:
+        events = []
         runner = GraphRunner([
-            Step(id="one", run=lambda _: StepResult(Outcome.PASS)),
-            Step(id="two", needs=("one",), run=lambda _: StepResult(Outcome.INFO)),
+            Step("one", lambda _: StepResult(Outcome.PASS, "ok", {"value": 42})),
         ])
-        runner.run(observers=[Recorder()])
-        self.assertEqual(
-            events,
-            [("start", "one"), ("end", "one:pass"), ("start", "two"), ("end", "two:info")],
-        )
+        report = runner.run(on_event=events.append)
+        start, attempt, finish = events
+        self.assertEqual(start.to_dict(), {
+            "kind": "step_started", "step_path": ["one"], "loop_iterations": [],
+        })
+        self.assertEqual(attempt.kind, "attempt_finished")
+        self.assertEqual(attempt.attempt, 1)
+        self.assertIsNone(attempt.result)
+        self.assertEqual(finish.kind, "step_finished")
+        self.assertIs(finish.result, report.results["one"])
+        self.assertIsNone(finish.attempt)
+        self.assertNotIn("result", finish.to_dict())
+        for event in (attempt, finish):
+            self.assertEqual(event.step_path, ("one",))
+            self.assertEqual(event.outcome, Outcome.PASS)
+            self.assertEqual(event.summary, "ok")
+            self.assertGreaterEqual(event.duration_ms, 0)
 
     def test_report_and_topology_json_serialization(self) -> None:
         runner = GraphRunner([
@@ -260,7 +263,9 @@ class TestRunnerSemantics(unittest.TestCase):
             report = runner.run(params={"current_os": "1.8", "target_os": "2.0"}, trace_path=trace)
             lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(lines), len(report.execution_order))
-            self.assertEqual(lines[0]["step_id"], "probe_device")
+            self.assertEqual(lines, [
+                {"step_id": sid, **report.results[sid].to_dict()} for sid in report.execution_order
+            ])
 
 
 class TestDeviceExample(unittest.TestCase):

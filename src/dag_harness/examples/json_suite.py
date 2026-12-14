@@ -54,7 +54,7 @@ def summarize(ctx: RunContext) -> StepResult:
 
 
 def build_runner() -> GraphRunner:
-    """Factory for `dag-harness --factory dag_harness.examples.json_suite:build_runner`."""
+    """Factory for `dag-harness dag_harness.examples.json_suite:build_runner`."""
     return GraphRunner([
         *probe_steps("east", demo_probe),
         *probe_steps("west", demo_probe),

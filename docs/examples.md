@@ -62,12 +62,55 @@ seed_environment
                └──> archive_report (always_run)
 ```
 
-## Run a bundled example
+## Run the examples
+
+Each factory accepts parameters through the runner. The following shell commands write small JSON files in the current directory.
+
+### Branch on the device version
 
 ```sh
-uv run dag-harness --list
-uv run dag-harness --example data --scenario corrupt --graph-after
-uv run dag-harness --example convergence --scenario healed --json
+printf '%s\n' '{"current_os":"1.8","target_os":"2.0"}' > device.json
+uv run dag-harness dag_harness.examples.device_validation:build_device_runner --params device.json --graph-after
 ```
 
-See [graph output in Build Your Own Suite](your-own-suite.md) and the [CLI reference](cli.md).
+The upgrade branch runs and the downgrade branch skips. Both feed the readiness check.
+
+### Promote with an advisory
+
+```sh
+printf '%s\n' '{"ref":"v2.4.1","approved":true,"low_sev_advisory":true}' > release.json
+uv run dag-harness dag_harness.examples.release_pipeline:build_release_runner --params release.json --workers 4
+```
+
+The scan reports INFO and promotion proceeds. Set `approved` to `false` to see the deployment steps skip.
+
+### Quarantine a failed batch
+
+```sh
+printf '%s\n' '{"orders_invalid":true}' > data.json
+uv run dag-harness dag_harness.examples.data_pipeline:build_data_runner --params data.json --graph-after
+```
+
+This example intentionally exits with code 1. Validation fails, publishing skips, and quarantine and cleanup still run. Replace the file contents with `{"drift_score":0.14}` for an advisory that allows publishing.
+
+### Recover on the second iteration
+
+```sh
+printf '%s\n' '{"converge_on_iteration":2}' > convergence.json
+uv run dag-harness dag_harness.examples.convergence_loop:build_convergence_runner --params convergence.json --attempts
+```
+
+The loop remediates after the first failure, then succeeds with an overall INFO result.
+
+### Use presets from Python
+
+The example modules also expose dictionaries such as `DEVICE_SCENARIOS`, `RELEASE_SCENARIOS`, `DATA_SCENARIOS`, and `CONVERGENCE_SCENARIOS`.
+
+```python
+from dag_harness.examples import DATA_SCENARIOS, build_data_runner
+
+report = build_data_runner().run(params=DATA_SCENARIOS["drift"])
+print(report.overall_outcome)
+```
+
+See [Build Your Own Suite](your-own-suite.md) for the fifth example, which passes JSON between steps and renders both graph views. The [CLI reference](cli.md) covers all output modes.

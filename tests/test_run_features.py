@@ -93,7 +93,13 @@ class TestArtifacts(unittest.TestCase):
                 return original_replace(path, target)
 
             with patch.object(Path, "replace", replace_file):
-                failed = runner.run(artifact_dir=parent)
+                events = []
+                failed = runner.run(artifact_dir=parent, on_event=events.append)
+                self.assertEqual(
+                    [(event.kind, event.outcome) for event in events if event.step_path == ("flaky",)],
+                    [("step_started", None), ("attempt_finished", Outcome.PASS),
+                     ("step_finished", Outcome.ERROR)],
+                )
                 self.assertEqual(failed.results["flaky"].outcome, Outcome.ERROR)
                 self.assertEqual(failed.results["flaky"].attempts, 1)
                 self.assertEqual(failed.results["cleanup"].outcome, Outcome.PASS)
@@ -102,6 +108,14 @@ class TestArtifacts(unittest.TestCase):
 
 
 class TestDiagnostics(unittest.TestCase):
+    def test_events_are_opt_in_and_accept_one_callable(self) -> None:
+        runner = GraphRunner([Step("probe", passed)])
+        with patch("dag_harness.runner.RunEvent") as event:
+            self.assertEqual(runner.run().overall_outcome, Outcome.PASS)
+            event.assert_not_called()
+        with self.assertRaisesRegex(TypeError, "on_event"):
+            runner.run(on_event=[print])
+
     def test_skip_reasons_and_report_history(self) -> None:
         reason = SkipReason("step_skipped")
         runner = GraphRunner([
@@ -132,6 +146,22 @@ class TestDiagnostics(unittest.TestCase):
         self.assertIn("skip: upstream_blocked (blocked)", runner.render_graph(report))
         self.assertEqual(GraphRunner([]).run(include_attempts=True).to_dict()["attempt_history"], [])
 
+    def test_direct_skip_and_gate_exception_have_distinct_attempt_counts(self) -> None:
+        runner = GraphRunner([
+            Step("skip", lambda _: StepResult(Outcome.SKIPPED)),
+            Step("gate", passed, when=lambda ctx: ctx.params["missing"]),
+            Step("blocked", passed, needs=("gate",)),
+        ])
+        events = []
+        report = runner.run(on_event=events.append, include_attempts=True)
+        self.assertEqual(report.results["skip"].skip_reason, SkipReason("step_skipped"))
+        self.assertEqual(report.results["gate"].outcome, Outcome.ERROR)
+        self.assertEqual([e.step_path for e in report.attempt_history], [("skip",)])
+        for sid in ("gate", "blocked"):
+            kinds = [e.kind for e in events if e.step_path == (sid,)]
+            self.assertEqual(kinds, ["step_started", "step_finished"])
+            self.assertEqual(report.results[sid].attempts, 0)
+
     def test_nested_events_and_subscriber_failure(self) -> None:
         cleanup = threading.Event()
         inner = loop_step(
@@ -143,11 +173,13 @@ class TestDiagnostics(unittest.TestCase):
                  needs=("outer",), always_run=True),
         ])
         events = []
-        report = runner.run(on_event=events.append, include_attempts=True, context_scope="ancestors")
+        report = runner.run(on_event=events.append, include_attempts=True)
         gates = [item for item in events if item.step_path == ("outer", "inner", "gate")]
-        self.assertEqual([item.kind for item in gates], ["nested_step_finished"] * 2)
-        self.assertEqual([item.loop_iterations for item in gates], [(1, 1), (2, 1)])
-        self.assertEqual([item.outcome for item in gates], [Outcome.SKIPPED] * 2)
+        self.assertEqual([item.kind for item in gates], ["step_started", "step_finished"] * 2)
+        self.assertEqual([item.loop_iterations for item in gates], [(1, 1)] * 2 + [(2, 1)] * 2)
+        self.assertEqual([item.outcome for item in gates], [None, Outcome.SKIPPED] * 2)
+        inner_events = [item.kind for item in events if item.step_path == ("outer", "inner")]
+        self.assertEqual(inner_events, ["step_started", "attempt_finished", "step_finished"] * 2)
         self.assertEqual(report.attempt_history, tuple(
             item for item in events if item.kind == "attempt_finished"
         ))
@@ -159,8 +191,12 @@ class TestDiagnostics(unittest.TestCase):
             calls.append(event)
             raise RuntimeError("subscriber failed")
 
-        with self.assertRaisesRegex(RuntimeError, "subscriber failed"):
-            runner.run(on_event=broken)
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            with self.assertRaisesRegex(RuntimeError, "subscriber failed"):
+                runner.run(on_event=broken, trace_path=trace, max_workers=2)
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual([item["step_id"] for item in records], ["outer", "cleanup"])
         self.assertTrue(cleanup.is_set())
         self.assertEqual(len(calls), 1)
 
@@ -186,11 +222,11 @@ class TestScheduling(unittest.TestCase):
             return StepResult(Outcome.PASS, data={"unrelated_visible": ctx.has_result("slow")})
 
         runner = GraphRunner([Step("slow", slow), Step("fast", fast), Step("child", child, ("fast",))])
-        report = runner.run(max_workers=2, context_scope="ancestors")
+        report = runner.run(max_workers=2)
         self.assertEqual(overlap, [True])
         self.assertFalse(report.results["child"].data["unrelated_visible"])
 
-    def test_context_scope_with_completed_unrelated_branch(self) -> None:
+    def test_only_ancestors_visible_across_worker_counts(self) -> None:
         def check(ctx: RunContext) -> StepResult:
             return StepResult(Outcome.PASS, data={
                 "unrelated": ctx.has_result("unrelated"),
@@ -208,11 +244,7 @@ class TestScheduling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for workers in (1, 2):
-                legacy = runner.run(max_workers=workers, artifact_dir=root)
-                scoped = runner.run(max_workers=workers, context_scope="ancestors", artifact_dir=root)
-                self.assertEqual(legacy.results["check"].data, {
-                    "unrelated": True, "failed": True, "path_visible": True, "root": {"value": 10},
-                })
+                scoped = runner.run(max_workers=workers, artifact_dir=root)
                 self.assertEqual(scoped.results["check"].data, {
                     "unrelated": False, "failed": False, "path_visible": False, "root": {"value": 10},
                 })
@@ -231,8 +263,8 @@ class TestFactoryCLI(unittest.TestCase):
             params = parent / "params.json"
             params.write_text('{"limit": 45}', encoding="utf-8")
             code = main([
-                "--factory", FACTORY, "--params", str(params), "--artifacts", str(parent),
-                "--context-scope", "ancestors", "--workers", "2", "--attempts", "--json",
+                FACTORY, "--params", str(params), "--artifacts", str(parent),
+                "--workers", "2", "--attempts", "--json",
             ])
             payload = json.loads(stdout.getvalue())
             artifacts = Path(payload["artifact_dir"])
@@ -244,19 +276,24 @@ class TestFactoryCLI(unittest.TestCase):
 
     def test_factory_graph_and_validation_errors(self) -> None:
         with redirect_stdout(StringIO()) as stdout:
-            self.assertEqual(main(["--factory", FACTORY, "--graph-after", "--attempts"]), 0)
+            self.assertEqual(main([FACTORY, "--graph-after", "--attempts"]), 0)
             self.assertIn("delivery/verify (loop 1) attempt 1: FAIL", stdout.getvalue())
             self.assertIn("overall: INFO", stdout.getvalue())
         with redirect_stdout(StringIO()) as stdout:
-            self.assertEqual(main(["--factory", FACTORY, "--graph"]), 0)
+            self.assertEqual(main([FACTORY, "--graph"]), 0)
             self.assertNotIn("Overall:", stdout.getvalue())
         for args in (
-            ["--factory", "invalid"],
-            ["--factory", "missing_suite:build"],
-            ["--factory", "dag_harness.examples.json_suite:demo_probe"],
-            ["--factory", FACTORY, "--example", "data"],
-            ["--factory", FACTORY, "--scenario", "clean"],
-            ["--graph-after", "--json"],
+            ["invalid"],
+            ["missing_suite:build"],
+            ["dag_harness.examples.json_suite:demo_probe"],
+            [FACTORY, "--example", "data"],
+            [FACTORY, "--scenario", "clean"],
+            [FACTORY, "--list"],
+            [FACTORY, "--context-scope", "ancestors"],
+            ["--factory", FACTORY],
+            [FACTORY, "--graph-after", "--json"],
+            [FACTORY, "--workers", "0"],
+            [],
         ):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as caught:
                 main(args)
@@ -272,6 +309,6 @@ class TestFactoryCLI(unittest.TestCase):
             redirect_stdout(StringIO()) as stdout,
             redirect_stderr(StringIO()) as stderr,
         ):
-            self.assertEqual(main(["--factory", FACTORY, "--json"]), 0)
+            self.assertEqual(main([FACTORY, "--json"]), 0)
         self.assertEqual(json.loads(stdout.getvalue())["overall_outcome"], "info")
         self.assertIn("Reading east", stderr.getvalue())
