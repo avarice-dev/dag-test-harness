@@ -9,7 +9,7 @@ Multi-stage test suites quickly accumulate ad-hoc flags, shared mutable state, a
 Each step receives a read-only **RunContext** containing run parameters and declared ancestor results, and returns an immutable **StepResult**.
 
 ```text
-RunContext (params + ancestors) ---> Step.run(ctx) ---> StepResult (outcome + summary + data)
+RunContext (params + ancestors) ──> Step.run(ctx) ──> StepResult (outcome + summary + data)
 ```
 
 | Outcome | Blocks downstream? | Effect on `overall_outcome` | Typical use |
@@ -23,7 +23,7 @@ RunContext (params + ancestors) ---> Step.run(ctx) ---> StepResult (outcome + su
 ## Minimal Example
 
 ```text
-probe --(ready)--> check (gated) ---> cleanup (always_run)
+probe ──(ready)──> check (gated) ──> cleanup (always_run)
 ```
 
 ```python

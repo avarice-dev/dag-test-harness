@@ -7,9 +7,8 @@ Write suites as normal Python modules that expose a zero-argument factory return
 Install `dag-test-harness` in your project and create an importable module such as `my_suite.py`:
 
 ```text
-params["temperature"] ---> probe --(JSON)--> validate ---> PASS / FAIL
-                                                ^
-params["limit"] --------------------------------+
+params["temperature"] ──> probe ──(JSON)──> validate ──> PASS / FAIL
+params["limit"]       ─────────────────────────┘
 ```
 
 ```python
@@ -137,9 +136,9 @@ Layer 3
 Each non-skipped top-level step writes its JSON payload into the run directory printed on the `Artifacts:` line:
 
 ```text
-east_probe.json ---> east_validate.json --\
-                                           +--> summary.json
-west_probe.json ---> west_validate.json --/
+east_probe.json ──> east_validate.json ──┐
+                                         ├──> summary.json
+west_probe.json ──> west_validate.json ──┘
 ```
 
 | File | Payload |

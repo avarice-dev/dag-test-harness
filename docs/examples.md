@@ -15,19 +15,12 @@ The bundled suites under [`src/dag_harness/examples/`](../src/dag_harness/exampl
 Models hardware/OS provisioning with mutually exclusive upgrade/downgrade branches, retries on flaky steps, and conditional diagnostics before teardown.
 
 ```text
-                  probe_device
-                 /            \
-       upgrade_os              downgrade_os
-                 \            /
-                 verify_os_ready
-                       |
-                 deploy_software
-                 /             \
-     check_functional       check_telemetry
-                 \             /
-           collect_diagnostics (always_run, on fail/info)
-                       |
-                 teardown_device (always_run)
+probe_device
+ ├──> upgrade_os   ──┐
+ └──> downgrade_os ──┴──> verify_os_ready ──> deploy_software
+                                                ├──> check_functional ──┐
+                                                └──> check_telemetry  ──┴──> collect_diagnostics
+                                                                               └──> teardown_device
 ```
 
 ```bash
@@ -49,19 +42,14 @@ uv run dag-harness dag_harness.examples.device_validation:build_device_runner \
 Models a CI/CD release flow with parallel verification, an approval gate that cascades skips across deployment stages, and an always-run notification step.
 
 ```text
-                         prepare
-            /         |            |             \
-         lint    unit_tests  integration_tests  security_scan
-            \         |            |             /
-                      approval_gate (when: approved)
-                            |
-                      deploy_canary (skip_on_upstream_skip)
-                            |
-                       canary_soak  (skip_on_upstream_skip, retries=2)
-                            |
-                      promote_prod  (skip_on_upstream_skip)
-                            |
-                         notify     (always_run)
+prepare
+ ├──> lint              ──┐
+ ├──> unit_tests        ──┤
+ ├──> integration_tests ──┼──> approval_gate (when: approved)
+ └──> security_scan     ──┘      └──> deploy_canary (skip_on_upstream_skip)
+                                        └──> canary_soak (skip_on_upstream_skip, retries=2)
+                                               └──> promote_prod (skip_on_upstream_skip)
+                                                      └──> notify (always_run)
 ```
 
 ```bash
@@ -83,15 +71,10 @@ Source: [release_pipeline.py](../src/dag_harness/examples/release_pipeline.py).
 Models multi-root ingestion and validation feeding a join step, with a conditional quarantine path on failure and guaranteed staging cleanup.
 
 ```text
-   fetch_orders       fetch_users      fetch_inventory
-        |                  |                  |
-  validate_orders    validate_users           |
-         \                 |                 /
-                    join_and_enrich
-                    /             \
-      publish_warehouse         quarantine_batch (always_run, on fail)
-                    \             /
-                    cleanup_staging (always_run)
+fetch_orders    ──> validate_orders ──┐
+fetch_users     ──> validate_users  ──┼──> join_and_enrich
+fetch_inventory ──────────────────────┘      ├──> publish_warehouse ──┐
+                                             └──> quarantine_batch  ──┴──> cleanup_staging
 ```
 
 ```bash
@@ -113,11 +96,13 @@ Source: [data_pipeline.py](../src/dag_harness/examples/data_pipeline.py).
 Models a bounded multi-step apply/verify/remediate cycle inside an otherwise acyclic pipeline using `loop_step`.
 
 ```text
-seed_environment ---> [ converge_loop (up to 3x) ] ---> certify_result ---> archive_report
-                            |                                               (always_run)
-                            v
-                      apply_state ---> run_verification ---> remediate
-                                                             (always_run, on fail)
+seed_environment
+ └──> converge_loop (max_iterations=3)
+        │   ┌─ inner DAG per iteration ──────────────────────────────┐
+        │   │ apply_state ─> run_verification ─> remediate (on fail) │
+        │   └────────────────────────────────────────────────────────┘
+        └──> certify_result
+               └──> archive_report (always_run)
 ```
 
 ```bash

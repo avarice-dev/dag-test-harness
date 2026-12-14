@@ -7,7 +7,7 @@ The core engine ([`models.py`](../src/dag_harness/models.py) and [`runner.py`](.
 Declare `produces` and `consumes` on `Step` to turn implicit dictionary lookups into checked contracts.
 
 ```text
-params["endpoint"] ---> fetch_target ---(endpoint, version)---> run_probe
+params["endpoint"] ──> fetch_target ──(endpoint, version)──> run_probe
 ```
 
 | Check timing | Rule | On violation |
@@ -102,14 +102,10 @@ Events fire synchronously on the executing thread in per-step lifecycle order. W
 Steps can exchange structured JSON in memory or persist run-scoped files on disk for external CLI tools and post-mortem debugging.
 
 ```text
-JSON string / Path
-       |
-       v
-StepResult.from_json() ---> StepResult.data
-                             /           \
-               in-memory round-trip     run-scoped artifact file
-                             \           /
-                         ctx.read_json(step_id)
+JSON string or Path
+ └──> StepResult.from_json() ──> StepResult.data
+                                   ├──> in-memory JSON round-trip ──┐
+                                   └──> run-scoped artifact file  ──┴──> ctx.read_json(step_id)
 ```
 
 | Task | API or behavior |
