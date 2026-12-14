@@ -1,14 +1,15 @@
 # dag-test-harness
 
-`dag-test-harness` runs Python test steps in dependency order using the standard library's `graphlib.TopologicalSorter`. It has no external runtime dependencies.
+Multi-stage test suites quickly accumulate ad-hoc flags, shared mutable state, and fragile `try/finally` blocks as branches, retries, and teardown steps grow. `dag-test-harness` models each suite as a directed acyclic graph on Python's standard-library `graphlib.TopologicalSorter` with zero external runtime dependencies.
 
-[Build your own suite and view graph output](docs/your-own-suite.md) · [Bundled examples](docs/examples.md) · [CLI reference](docs/cli.md)
+[Build your own suite](docs/your-own-suite.md) · [Reference examples](docs/examples.md) · [CLI reference](docs/cli.md) · [Extension guide](docs/extensibility.md) · [Design choices](docs/design.md)
 
 ## Outcomes and Data Flow
 
+Each step receives a read-only **RunContext** containing run parameters and declared ancestor results, and returns an immutable **StepResult**.
+
 ```text
-RunContext                  Step.run(ctx)              StepResult
-params + ancestor results  -------------->  outcome + summary + data
+RunContext (params + ancestors) ---> Step.run(ctx) ---> StepResult (outcome + summary + data)
 ```
 
 | Outcome | Blocks downstream? | Effect on `overall_outcome` | Typical use |
@@ -17,12 +18,12 @@ params + ancestor results  -------------->  outcome + summary + data
 | `INFO` | No | `INFO` (unless `FAIL`/`ERROR`) | Non-fatal advisory, fallback path, or healed retry |
 | `FAIL` | Yes (transitive) | `FAIL` (unless `ERROR`) | Hard test or assertion failure |
 | `ERROR` | Yes (transitive) | `ERROR` | Unhandled exception or contract violation |
-| `SKIPPED` | Propagates upstream failures, otherwise follows `skip_on_upstream_skip` | `SKIPPED` if all skipped | Gate returned `False` or upstream failed |
+| `SKIPPED` | Propagates upstream failures; otherwise follows `skip_on_upstream_skip` | `SKIPPED` if all skipped | Gate returned `False`, upstream failed, or step skipped itself |
 
 ## Minimal Example
 
 ```text
-probe -- ready --> check (gated) --> cleanup (always_run)
+probe --(ready)--> check (gated) ---> cleanup (always_run)
 ```
 
 ```python
@@ -62,7 +63,7 @@ uv run python -m unittest discover -s tests -v
 
 ## Scope and Non-Goals
 
-The harness schedules Python steps in one process. Suites supply their own integrations and execution policies. See the [extension guide](docs/extensibility.md#non-goals) for the full scope.
+`dag-test-harness` is a single-process Python library first, with a thin CLI for previewing and running importable factories. Domain clients, declarative DSLs, timeouts, retry backoff, caching, and distributed execution stay in user code. See [Non-Goals](docs/extensibility.md#non-goals) and [Design Choices](docs/design.md).
 
 ## Repository Layout
 
@@ -70,11 +71,11 @@ The harness schedules Python steps in one process. Suites supply their own integ
 |---|---|
 | [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunEvent`, `SkipReason`, `RunReport` |
 | [`src/dag_harness/runner.py`](src/dag_harness/runner.py) | `GraphRunner`, `GraphError`, `JsonlTraceObserver`, `loop_step` |
-| [`src/dag_harness/_artifacts.py`](src/dag_harness/_artifacts.py) | Artifact naming and atomic publication |
+| [`src/dag_harness/_artifacts.py`](src/dag_harness/_artifacts.py) | Run-scoped artifact naming and atomic publication |
 | [`src/dag_harness/render.py`](src/dag_harness/render.py) | `render_graph` terminal DAG renderer (static or with `RunReport`) |
-| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Reference pipelines and the JSON suite |
+| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Five reference DAG suites (`device`, `release`, `data`, `convergence`, `json_suite`) |
 | [`src/dag_harness/cli.py`](src/dag_harness/cli.py) | `dag-harness` CLI entrypoint |
-| [`docs/README.md`](docs/README.md) | Documentation index and starting orientation |
+| [`docs/README.md`](docs/README.md) | Documentation index |
 | [`tests/`](tests/) | `unittest` suite |
 
 ## License

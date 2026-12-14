@@ -1,20 +1,20 @@
 # Extending dag-test-harness
 
-Import the public API from `dag_harness`. The Python snippets below build on each other.
+The core engine ([`models.py`](../src/dag_harness/models.py) and [`runner.py`](../src/dag_harness/runner.py)) is domain-agnostic. Your own suite imports only from `dag_harness` and wires domain clients, assertions, and integrations directly in Python.
 
 ## 1. Define Steps and Data Contracts
 
+Declare `produces` and `consumes` on `Step` to turn implicit dictionary lookups into checked contracts.
+
 ```text
-ctx.params["endpoint"] --> fetch_target -- endpoint --> run_probe
-                                |
-                                +-- also produces version
+params["endpoint"] ---> fetch_target ---(endpoint, version)---> run_probe
 ```
 
-| Check | Rule | Failure |
+| Check timing | Rule | On violation |
 |---|---|---|
-| Graph construction | Each `consumes` source must be an ancestor | `GraphError` |
-| Graph construction | If the source declares `produces`, the requested key must appear there | `GraphError` |
-| Each PASS or INFO attempt | Result data must contain every declared output key | ERROR, eligible for retry |
+| Graph construction | Every `consumes` source must be a declared ancestor | Raises `GraphError` |
+| Graph construction | If the source declares `produces`, the consumed key must be listed there | Raises `GraphError` |
+| Each `PASS` / `INFO` attempt | Returned `data` must contain every key in `produces` | Converts to `ERROR` (eligible for retry) |
 
 ```python
 from dag_harness import GraphRunner, Outcome, RunContext, Step, StepResult
@@ -43,100 +43,101 @@ runner = GraphRunner([
 
 ## 2. Build Custom Control Flow
 
+Compose branches, skip cascades, teardown steps, retries, and bounded loops from `Step` flags and `loop_step`:
+
 | Pattern | How to wire it |
 |---|---|
-| **Exclusive branch** | Two steps with the same `needs` and mutually exclusive `when` predicates. Rejoin at a downstream step listing both in `needs`. |
+| **Exclusive branch** | Give two steps the same `needs` and mutually exclusive `when` predicates; rejoin downstream by listing both in `needs`. |
 | **Skip cascade** | Put `when` on a gate step, then set `skip_on_upstream_skip=True` on every step in the gated chain. |
-| **Always-run cleanup / diagnostics** | Set `always_run=True` (optionally combined with `when=lambda ctx: ctx.any_failed() or ctx.any_info()`). |
-| **Flaky single step** | Set `max_attempts=N` to retry FAIL or ERROR up to N total calls. |
+| **Always-run cleanup / diagnostics** | Set `always_run=True`, optionally combined with `when=lambda ctx: ctx.any_failed() or ctx.any_info()`. |
+| **Flaky single step** | Set `max_attempts=N` to retry `FAIL` or `ERROR` up to `N` total calls. |
 | **Multi-step retry / remediation loop** | Wrap an inner `list[Step]` in `loop_step(id=..., body=..., max_iterations=N, until=...)`. Each iteration receives `iteration`, `max_iterations`, and `prev_report` in `ctx.params`. |
-| **Parallel execution** | Pass `max_workers=N` to `runner.run(...)`. As each step finishes, the runner can release its dependents while work continues on other branches. |
+| **Parallel execution** | Pass `max_workers=N` to `runner.run(...)`. Dependents start as soon as their own prerequisites finish. |
 
-Steps and gates can inspect only their ancestors. Declare every branch that a cleanup or summary step needs. [Scheduling and visibility](design.md#ancestor-visibility)
+Steps and gates can inspect *only* their declared ancestors, so list every branch a cleanup or summary step needs. See [Ancestor visibility](design.md#ancestor-visibility).
 
 ## 3. Observe Runs with RunEvent
 
-Pass one callback to `on_event`. It can forward events to multiple integrations.
+Pass a single `on_event` callback to observe top-level steps, retries, and nested loop steps through one interface. Callers that need multiple subscribers compose them in Python.
 
 ```python
-from dag_harness import RunEvent
+from dag_harness import GraphRunner, Outcome, RunEvent, Step, StepResult
 
 def log_progress(event: RunEvent) -> None:
     if event.kind == "step_finished" and event.result is not None:
         print("/".join(event.step_path), event.loop_iterations, event.result.outcome.value)
 
-report = runner.run(
-    params={"endpoint": "worker-1"}, on_event=log_progress, include_attempts=True,
-)
+runner = GraphRunner([Step("probe", lambda ctx: StepResult(Outcome.PASS, "ok"))])
+report = runner.run(on_event=log_progress, include_attempts=True)
 ```
+
+Every `RunEvent` carries `step_path` (enclosing loop IDs followed by step ID) and `loop_iterations` (1-based iteration indices from outermost to innermost):
 
 | Step location | `step_path` | `loop_iterations` |
 |---|---|---|
-| Top-level probe | `("probe",)` | `()` |
-| Verify in delivery iteration 2 | `("delivery", "verify")` | `(2,)` |
-| Gate in nested loops | `("outer", "inner", "gate")` | `(1, 3)` |
+| Top-level `probe` | `("probe",)` | `()` |
+| `verify` in `delivery` iteration 2 | `("delivery", "verify")` | `(2,)` |
+| `gate` in nested loops | `("outer", "inner", "gate")` | `(1, 3)` |
 
-| Event | When it fires | Additional fields |
+| Event `kind` | When it fires | Additional fields |
 |---|---|---|
-| `step_started` | Once before upstream and gate checks | None |
-| `attempt_finished` | After each invocation, including output validation | 1-based `attempt`, `outcome`, `summary`, individual `duration_ms` |
-| `step_finished` | Once after retries and artifact publication | Final `outcome`, `summary`, `duration_ms` and full `result` |
+| `step_started` | Once per step, before upstream and gate checks | None |
+| `attempt_finished` | After each callable invocation, including contract and JSON checks | 1-based `attempt`, `outcome`, `summary`, individual `duration_ms` |
+| `step_finished` | Once after final outcome and artifact publication | Final `outcome`, `summary`, `duration_ms`, full `result` |
 
-Unused fields default to `None` except `summary`, which defaults to an empty string. `event.to_dict()` omits the result object, absent fields, and an empty start summary.
+Unused fields default to `None` except `summary` (`""`). `event.to_dict()` omits `result`, absent fields, and an empty `step_started` summary.
 
-| Case | Attempt events | Final outcome |
+| Execution case | `attempt_finished` count | Final outcome |
 |---|---|---|
-| Blocked or false gate | 0 | SKIPPED |
-| Gate raises | 0 | ERROR |
-| Callable returns SKIPPED on first call | 1 | SKIPPED, default reason `step_skipped` |
-| First call fails, second succeeds | 2 | PASS |
-| First call succeeds, artifact publication fails | 1 | ERROR |
+| Blocked upstream or `when` returned `False` | `0` | `SKIPPED` |
+| `when` gate raised an exception | `0` | `ERROR` |
+| Callable returned `SKIPPED` | `1` | `SKIPPED` (defaults to `SkipReason("step_skipped")`) |
+| First attempt failed, second passed | `2` | `PASS` |
+| Callable passed, artifact publication failed | `1` | `ERROR` |
 
-Each step emits events in lifecycle order on its executing thread. Independent steps can call the handler concurrently, so synchronize shared state. If a callback raises, the runner disables it, lets in-flight calls, tracing and cleanup finish, then raises the first exception.
+Events fire synchronously on the executing thread in per-step lifecycle order. With `max_workers > 1`, independent steps can invoke `on_event` concurrently, so synchronize shared state. If `on_event` raises, the runner disables further calls to it, lets in-flight calls, tracing, and cleanup finish, then re-raises the first exception.
 
 ## 4. Inter-Step JSON Payloads and Exports
 
+Steps can exchange structured JSON in memory or persist run-scoped files on disk for external CLI tools and post-mortem debugging.
+
 ```text
-JSON string or Path
-        |
-        v
-StepResult.from_json(...) --> StepResult.data
-                                   |
-                    +--------------+----------------+
-                    v                               v
-           In-memory JSON round trip        Per-run artifact file
-                    |                               |
-                    +------------+------------------+
-                                 v
-                      ctx.read_json(step_id)
+JSON string / Path
+       |
+       v
+StepResult.from_json() ---> StepResult.data
+                             /           \
+               in-memory round-trip     run-scoped artifact file
+                             \           /
+                         ctx.read_json(step_id)
 ```
 
 | Task | API or behavior |
 |---|---|
 | Enable artifacts | Pass `artifact_dir=Path("artifacts")` or `--artifacts artifacts` |
-| Locate this run | Read `report.artifact_dir` or the CLI's artifacts line |
-| Locate an upstream file | Use `ctx.artifact_path(step_id)` to account for encoded filenames |
-| Read upstream JSON | `ctx.read_json(step_id)` uses the current run's file when available and otherwise round-trips result data |
-| Publish a payload | Each non-skipped top-level step atomically writes its final serializable data. Loop results include the inner reports |
-| Serialization fails | The attempt returns ERROR and can retry |
-| File publication fails | The step ends in ERROR after its final attempt |
+| Locate this run | Read `report.artifact_dir` or the CLI `Artifacts:` line |
+| Locate an upstream file | Call `ctx.artifact_path(step_id)` (handles encoded filenames safely) |
+| Read upstream JSON | Call `ctx.read_json(step_id)` (reads the current run's file when persisted, else round-trips in memory) |
+| Publish payloads | Non-skipped top-level steps atomically write their final serializable payload; loop results include inner reports |
+| Serialization failure | Converts the attempt to `ERROR` and remains eligible for retries |
+| Publication failure | Ends the step in `ERROR` after the final attempt without re-invoking the callable |
 
-[Runnable producer and consumer](your-own-suite.md#define-an-importable-factory) · [Artifact isolation](design.md#artifact-isolation)
+See [Build Your Own Suite](your-own-suite.md#define-an-importable-factory) for runnable producer/consumer code and [Artifact isolation](design.md#artifact-isolation) for the directory layout.
 
-### Choose an output
+### Choose an Output
 
-| Output | Python | Contents |
+| Output | Python API | Contents |
 |---|---|---|
-| Static graph | `runner.render_graph()` | Layers, dependencies, gates, retries and contracts |
-| Annotated graph | `runner.render_graph(report)` | Outcomes, durations and skip causes |
-| Topology | `runner.to_dict()` | Step IDs, dependencies, flags and contracts |
-| Live trace | `runner.run(trace_path=Path("run.jsonl"))` | One JSONL record per top-level finish |
-| Run report | `report.to_dict()`, `report.to_json()`, `report.write_json(path)` | Overall outcome, execution order and step results |
-| Attempt history | `runner.run(include_attempts=True)` | Adds `attempt_history` to the report, including nested attempts |
+| Static graph | `runner.render_graph()` | Layers, dependencies, gates, retries, and contracts |
+| Annotated graph | `runner.render_graph(report)` | Outcomes, durations, and skip reasons |
+| Topology dict | `runner.to_dict()` | Step IDs, dependencies, flags, and contracts |
+| Live JSONL trace | `runner.run(trace_path=Path("run.jsonl"))` | One JSONL record per completed top-level step |
+| Run report | `report.to_dict()`, `report.to_json()`, `report.write_json(path)` | Overall outcome, execution order, and step results |
+| Attempt history | `runner.run(include_attempts=True)` | Adds `attempt_history` to the report (including nested loop attempts) |
 
-Each trace record contains `step_id`, `outcome`, `summary`, `data`, `attempts`, `duration_ms` and any `skip_reason`. Each run opens the trace file for writing. Concurrent finishes can appear in a different order from `report.execution_order`.
+Each JSONL trace record contains `step_id`, `outcome`, `summary`, `data`, `attempts`, `duration_ms`, and any `skip_reason`. Each run opens the trace file fresh; concurrent finishes can appear in a different order than `report.execution_order`.
 
-### Extract skip reasons from a report
+### Extract Skip Reasons from a Report
 
 ```python
 def format_skips(payload: dict) -> list[str]:
@@ -151,9 +152,12 @@ for line in format_skips(report.to_dict()):
     print(line)
 ```
 
-## 5. Test a Step Group
+## 5. Unit-Test a Step Group
+
+Because suites are plain Python, you can test reusable step groups in isolation with fakes:
 
 ```python
+from dag_harness import GraphRunner, Outcome
 from dag_harness.examples.json_suite import probe_steps
 
 def fake_probe(target: str) -> str:
@@ -167,10 +171,12 @@ assert result.data["temperature"] == 42
 
 ## Non-Goals
 
+Core scope is intentionally frozen so the runner stays lightweight and predictable:
+
 | Runner responsibility | Application or external tooling |
 |---|---|
-| Python factories and steps | YAML or TOML parsing, plugin discovery and registration |
-| Attempt limits and bounded loops | Timeouts, retry backoff, jitter and exception filters |
-| Calling step functions | HTTP, SSH, device access, database queries and subprocess management |
+| Python factories and steps | Declarative YAML/TOML DAG languages, plugin discovery, and registration |
+| Attempt limits and bounded loops | Timeouts, retry backoff, jitter, and exception filters |
+| Calling step functions | HTTP, SSH, device access, database queries, and subprocess wrappers |
 | In-memory scheduling in one process | Distributed workers and job queues |
-| JSON exports and artifacts | Caching, checkpointing and recovery |
+| JSON exports and run-scoped artifacts | Caching, checkpoint-resume, and durable state machines |

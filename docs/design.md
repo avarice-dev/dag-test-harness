@@ -1,43 +1,43 @@
 # Design Choices
 
+`dag-test-harness` stays small by enforcing one deterministic execution model and leaving domain clients, integrations, and execution policies to user code.
+
 ```text
-Python code ------------------+
-                              v
-CLI --> MODULE:CALLABLE --> GraphRunner --> RunReport
-                              |
-                              +--> optional events, trace and artifacts
+Python suite ---> MODULE:CALLABLE ---> GraphRunner ---> RunReport
+                                            |
+                                            +---> on_event / JSONL trace / artifacts
 ```
 
 | Choice | Benefit | Trade-off |
 |---|---|---|
-| Python factories | The CLI and library run the same suites | The factory must be importable |
-| Standard library | Zero external runtime dependencies | Local execution with Python threads |
-| One dependency graph | The same inputs are visible at every worker count | Each step must declare its dependencies |
-| User-defined steps | Domain logic stays in ordinary Python | Suites own their clients and execution policies |
+| **Python factories** | The CLI and library execute the exact same suites | Factories must be importable |
+| **Standard library only** | Zero external runtime dependencies | Local execution with Python threads |
+| **Single dependency model** | Identical inputs visible at every worker count | Every step must declare all dependencies it reads |
+| **User-defined steps** | Domain logic stays in ordinary Python | Suites own their clients and execution policies |
 
-## Continuous dependency-driven scheduling
+## Continuous Dependency-Driven Scheduling
+
+With `max_workers > 1`, the runner uses one `ThreadPoolExecutor` per graph and releases dependents via `wait(..., return_when=FIRST_COMPLETED)` as soon as their own prerequisites finish. With `max_workers=1`, ready nodes drain synchronously with no thread pool overhead.
 
 ```text
-fast_setup (1s)  --> fast_check (1s) --+
-                                       +--> summary (always_run)
-slow_setup (60s) --> slow_check (1s) --+
+fast_setup (1s)  ---> fast_check (1s)  --\
+                                          +--> summary (always_run)
+slow_setup (60s) ---> slow_check (1s)  --/
 ```
 
-With two workers, `fast_check` can start 59 seconds before `slow_setup` finishes.
+With two workers, `fast_check` starts at `t = 1s` without waiting 59 seconds for `slow_setup`:
 
 | Time | Worker 1 | Worker 2 |
 |---|---|---|
-| 0-1 s | `fast_setup` | `slow_setup` |
-| 1-2 s | `fast_check` | `slow_setup` |
-| 2-60 s | Available | `slow_setup` |
-| 60-61 s | Available | `slow_check` |
-| 61 s | `summary` starts | Available |
+| `0-1 s` | `fast_setup` | `slow_setup` |
+| `1-2 s` | `fast_check` | `slow_setup` |
+| `2-60 s` | Idle | `slow_setup` |
+| `60-61 s` | Idle | `slow_check` |
+| `61 s` | `summary` starts | Idle |
 
-One worker runs ready steps synchronously. With multiple workers, the coordinator uses a single thread pool per graph and `wait(..., return_when=FIRST_COMPLETED)` to release newly ready steps.
+## Ancestor Visibility
 
-## Ancestor visibility
-
-Graph edges determine which results a step can read through `RunContext`. The rule covers gates, status helpers and artifact lookups, including inside loops.
+Because unrelated branches finish concurrently, graph edges strictly define which results a step can read through `RunContext`. This rule applies uniformly to step bodies, `when` gates, status helpers (`ctx.any_failed()`, `ctx.any_info()`), and `ctx.artifact_path()` across serial, parallel, and nested runs.
 
 | Step | Visible results |
 |---|---|
@@ -46,66 +46,71 @@ Graph edges determine which results a step can read through `RunContext`. The ru
 | `slow_check` | `slow_setup` |
 | `summary` | Both checks and both setups |
 
-## Failure and skip propagation
+## Failure and Skip Propagation
+
+Hard failures block downstream work transitively while optional gates isolate skips to steps that opt in:
 
 ```text
-validate [FAIL] --> publish [SKIPPED] --> announce [SKIPPED]
-                       |
-                       +--> cleanup [runs with always_run=True]
+validate [FAIL] ---> publish [SKIPPED] ---> announce [SKIPPED]
+                       \
+                        +--> cleanup [runs: always_run=True]
 ```
 
-| Skip reason | Cause | Effect on ordinary dependents |
+| `SkipReason` code | Cause | Effect on ordinary dependents |
 |---|---|---|
-| `upstream_blocked` | An upstream failure or error | Blocking continues through the branch |
-| `gate_false` | The gate returned false | Only direct dependents with `skip_on_upstream_skip=True` skip |
-| `step_skipped` | The callable returned SKIPPED | Same as a false gate |
+| `upstream_blocked` | An upstream `FAIL` or `ERROR` | Blocking propagates transitively through the branch |
+| `gate_false` | `when(ctx)` returned `False` | Only direct dependents with `skip_on_upstream_skip=True` skip |
+| `step_skipped` | The step callable returned `SKIPPED` | Same as `gate_false` |
 | `upstream_skipped` | A direct dependency skipped and this step opted in | Each subsequent step must opt in |
 
-`always_run=True` bypasses upstream blocking and skip checks. The step's own `when` gate still applies. See [outcome precedence](../README.md#outcomes-and-data-flow).
+`always_run=True` bypasses upstream blocking and skip checks, while the step's own `when` gate still applies. See [Outcomes and Data Flow](../README.md#outcomes-and-data-flow).
 
-## Bounded loops
+## Bounded Loops
+
+`graphlib.TopologicalSorter` requires an acyclic graph. `loop_step` supports multi-step retry or convergence flows by wrapping a bounded inner `GraphRunner` inside one outer `Step`:
 
 ```text
-Outer graph     setup --> loop_step --> certify
-                              |
-                              +-- runs an inner DAG up to max_iterations
-                                  apply --> verify --> remediate
+Outer DAG:   setup ---> [ loop_step (<= max_iterations) ] ---> certify
+                                |
+                                v
+Inner DAG:                apply ---> verify ---> remediate
 ```
 
 | Boundary | Data |
 |---|---|
-| Into each inner run | Outer parameters plus `iteration`, `max_iterations` and `prev_report` |
-| Stop condition | `until(report)` succeeds or the iteration limit is reached |
-| Back to the outer graph | A single result with `iterations`, `converged` and `count` |
+| Into each inner run | Outer params plus `iteration`, `max_iterations`, and `prev_report` |
+| Stop condition | `until(report)` returns `True` or `max_iterations` is reached |
+| Back to the outer graph | One `StepResult` with `iterations`, `converged`, and `count` |
 
-Each graph stays acyclic, so `graphlib.TopologicalSorter` can validate both before execution.
+Both outer and inner graphs remain statically acyclic and validated before execution.
 
-## Event routing
+## Event Routing
+
+Observability flows through a single `RunEvent` stream rather than separate top-level and retry hook APIs:
 
 ```text
-Top-level and nested steps
-            |
-            v
-         RunEvent --+--> on_event          all lifecycle events
-                    +--> attempt_history   completed attempts
-                    +--> JSONL trace       top-level finishes
+                   +--> on_event          (all lifecycle events)
+steps ---> RunEvent +--> attempt_history  (completed attempts)
+                   +--> JSONL trace       (top-level finishes)
 ```
 
-With all three options off, the runner skips event allocation, instrumentation locks and per-attempt timers. See [event fields and callback behavior](extensibility.md#3-observe-runs-with-runevent).
+When `on_event`, `trace_path`, and `include_attempts` are all disabled, the runner skips event allocation, instrumentation locks, and per-attempt timers. See [Observe Runs with RunEvent](extensibility.md#3-observe-runs-with-runevent).
 
-## Artifact isolation
+## Artifact Isolation
+
+Each run with `artifact_dir` writes into a fresh `run-*` child directory and publishes payloads atomically via temp-file replacement:
 
 ```text
 artifacts/
-+-- run-a/                  First run
-|   +-- probe.json
-|   +-- validate.json
-+-- run-b/                  Second run, probe skipped
-    +-- summary.json
+  run-<id-1>/            # first run
+    probe.json
+    validate.json
+  run-<id-2>/            # second run (probe skipped -> no probe.json)
+    summary.json
 ```
 
-Each run gets a fresh directory. The runner writes a temporary file beside its destination and atomically replaces the destination once the final payload is ready. A skipped producer leaves no file for that run. See [JSON handling and publication errors](extensibility.md#4-inter-step-json-payloads-and-exports).
+Repeated or concurrent runs never overwrite each other, and a skipped producer leaves no stale file behind. See [Inter-Step JSON Payloads and Exports](extensibility.md#4-inter-step-json-payloads-and-exports).
 
 ## Scope
 
-The [extension guide](extensibility.md#non-goals) lists the responsibilities of the runner and suite authors.
+See [Non-Goals](extensibility.md#non-goals) for the explicit boundary between runner responsibilities and user code.
