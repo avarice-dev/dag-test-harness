@@ -61,6 +61,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to write per-step JSONL execution trace",
     )
     parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="Render the DAG topology for the selected example to the terminal and exit",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="emit_json",
@@ -78,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     builder, scenarios, default_scenario = EXAMPLES[args.example]
+    runner = builder()
+    if args.graph:
+        print(runner.render_graph())
+        return 0
+
     scenario_name = args.scenario or default_scenario
     if scenario_name not in scenarios:
         valid = ", ".join(sorted(scenarios))
@@ -85,7 +95,6 @@ def main(argv: list[str] | None = None) -> int:
             f"unknown scenario {scenario_name!r} for example {args.example!r} (choose from: {valid})"
         )
 
-    runner = builder()
     report = runner.run(
         params=scenarios[scenario_name],
         max_workers=args.workers,

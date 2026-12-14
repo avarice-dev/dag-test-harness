@@ -30,6 +30,7 @@ Every step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`,
 | `observers=[...]` / `trace_path` | `GraphRunner.run` | Pluggable `RunObserver` hooks (`on_step_start`, `on_step_end`) and built-in `JsonlTraceObserver` |
 | `max_workers=N` | `GraphRunner.run` | Runs independent ready frontier steps concurrently (`ThreadPoolExecutor`) |
 | `report.to_json()` / `runner.to_dict()` | `RunReport` / `GraphRunner` | Versioned JSON run reports (`schema_version = "1"`) and static topology export |
+| `runner.render_graph(report=None)` | `GraphRunner` / `render` | Layered ASCII terminal graph of static topology or live `RunReport` outcomes |
 
 ```python
 from dag_harness import GraphRunner, Outcome, Step, StepResult
@@ -127,6 +128,9 @@ seed_environment
 # List examples and preset scenarios (* marks default)
 uv run dag-harness --list
 
+# Render a suite's DAG topology to the terminal without running it
+uv run dag-harness --example data --graph
+
 # Run examples
 uv run dag-harness --example device --scenario downgrade --workers 2
 uv run dag-harness --example release --scenario dry_run
@@ -142,7 +146,7 @@ uv run python -m unittest discover -s tests -v
 ```text
 usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
                    [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
-                   [--json]
+                   [--graph] [--json]
 
 Run example graphlib-based DAG test pipelines.
 
@@ -156,6 +160,8 @@ options:
   --workers WORKERS     Max concurrent workers for independent stages
                         (default: 1)
   --trace TRACE         Optional path to write per-step JSONL execution trace
+  --graph               Render the DAG topology for the selected example to
+                        the terminal and exit
   --json                Emit the final RunReport as JSON to stdout
 ```
 
@@ -176,6 +182,7 @@ Exit code is `0` for `PASS`, `INFO`, and `SKIPPED`, and `1` for `FAIL` or `ERROR
 |---|---|
 | [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunObserver`, `RunReport` |
 | [`src/dag_harness/runner.py`](src/dag_harness/runner.py) | `GraphRunner`, `GraphError`, `JsonlTraceObserver`, `loop_step` |
+| [`src/dag_harness/render.py`](src/dag_harness/render.py) | `render_graph` layered terminal DAG renderer (static or annotated with `RunReport`) |
 | [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Four reference DAG topologies (`device`, `release`, `data`, `convergence`) |
 | [`src/dag_harness/cli.py`](src/dag_harness/cli.py) | `dag-harness` CLI entrypoint |
 | [`docs/extensibility.md`](docs/extensibility.md) | Guide to custom steps, data contracts, observers, and JSON exports |

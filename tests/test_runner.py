@@ -126,6 +126,20 @@ class TestContractsObserversAndJson(unittest.TestCase):
             report.write_json(out)
             self.assertEqual(json.loads(out.read_text(encoding="utf-8")), parsed)
 
+    def test_render_graph_static_and_with_report(self) -> None:
+        runner = build_data_runner()
+        static = runner.render_graph()
+        self.assertIn("DAG (9 steps, 5 layers)", static)
+        self.assertIn("Layer 0 (roots) [parallel x3]", static)
+        self.assertIn("quarantine_batch  (gated; always_run)", static)
+
+        report = runner.run(params={"batch_id": "2026-12-13", "orders_invalid": True})
+        annotated = runner.render_graph(report)
+        self.assertIn("overall: FAIL", annotated)
+        self.assertIn("[FAIL] validate_orders", annotated)
+        self.assertIn("[SKIPPED] publish_warehouse", annotated)
+        self.assertIn("[PASS] quarantine_batch", annotated)
+
 
 class TestRunnerSemantics(unittest.TestCase):
     def test_info_does_not_block_downstream_and_surfaces_overall(self) -> None:

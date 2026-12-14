@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from .models import Outcome, RunContext, RunObserver, RunReport, Step, StepResult
+from .render import render_graph
 
 
 class GraphError(ValueError):
@@ -78,6 +79,10 @@ class GraphRunner:
                 seen.add(cur)
                 stack.extend(self._steps[cur].needs)
         return frozenset(seen)
+
+    def render_graph(self, report: RunReport | None = None) -> str:
+        """Render the DAG topology (and optional RunReport outcomes) for the terminal."""
+        return render_graph(self, report=report)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the static graph topology and declared data contracts."""

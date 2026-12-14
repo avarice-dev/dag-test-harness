@@ -7,6 +7,7 @@ from .models import (
     Step,
     StepResult,
 )
+from .render import render_graph
 from .runner import GraphError, GraphRunner, JsonlTraceObserver, loop_step
 
 __all__ = [
@@ -21,4 +22,5 @@ __all__ = [
     "Step",
     "StepResult",
     "loop_step",
+    "render_graph",
 ]

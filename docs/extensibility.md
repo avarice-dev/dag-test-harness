@@ -68,6 +68,7 @@ For append-only JSONL traces, use the built-in `JsonlTraceObserver(Path(...))` o
 
 Both the static graph topology and the final run report serialize cleanly to JSON:
 
+- **Terminal graph rendering**: `print(runner.render_graph())` prints the layered static DAG topology (with parallel frontier counts, gates, retries, and `produces`/`consumes` tags); `print(runner.render_graph(report))` overlays each step's `[PASS]`/`[INFO]`/`[FAIL]`/`[SKIPPED]`/`[ERROR]` outcome and duration.
 - **Graph topology**: `runner.to_dict()` exports every step's `id`, `needs`, flags, `produces`, and `consumes` (useful for external visualizers, docs generation, or CI diffing).
 - **Run report**: `report.to_dict()`, `report.to_json(indent=2)`, and `report.write_json(Path("report.json"))` emit a versioned payload (`schema_version = "1"`):
 
