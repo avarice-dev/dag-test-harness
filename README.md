@@ -107,7 +107,8 @@ Pass `--help` for option descriptions or see [docs/examples.md](docs/examples.md
 | [`src/dag_harness/render.py`](src/dag_harness/render.py) | `render_graph` terminal DAG renderer (static or with `RunReport`) |
 | [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Four reference DAG topologies (`device`, `release`, `data`, `convergence`) |
 | [`src/dag_harness/cli.py`](src/dag_harness/cli.py) | `dag-harness` CLI entrypoint |
-| [`docs/extensibility.md`](docs/extensibility.md) | Custom steps, data contracts, observers, and JSON exports |
+| [`docs/README.md`](docs/README.md) | Documentation index and starting orientation |
+| [`docs/extensibility.md`](docs/extensibility.md) | Custom steps, data contracts, observers, and inter-step JSON |
 | [`docs/examples.md`](docs/examples.md) | All four example DAGs, graph renderings, and full CLI reference |
 | [`tests/test_runner.py`](tests/test_runner.py) | `unittest` suite |
 
