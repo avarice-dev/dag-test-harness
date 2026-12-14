@@ -1,5 +1,5 @@
 from .models import Outcome, RunContext, RunReport, Step, StepResult
-from .runner import GraphError, GraphRunner
+from .runner import GraphError, GraphRunner, loop_step
 
 __all__ = [
     "GraphError",
@@ -9,4 +9,5 @@ __all__ = [
     "RunReport",
     "Step",
     "StepResult",
+    "loop_step",
 ]

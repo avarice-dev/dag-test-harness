@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -191,3 +191,76 @@ class GraphRunner:
         record = {"step_id": step_id, **res.to_dict()}
         fh.write(json.dumps(record) + "\n")
         fh.flush()
+
+
+def loop_step(
+    *,
+    id: str,
+    body: Iterable[Step],
+    max_iterations: int,
+    needs: tuple[str, ...] = (),
+    when: Callable[[RunContext], bool] | None = None,
+    until: Callable[[RunReport], bool] | None = None,
+    max_workers: int = 1,
+    always_run: bool = False,
+    skip_on_upstream_skip: bool = False,
+) -> Step:
+    """Create a bounded multi-step loop node backed by an inner GraphRunner.
+
+    Runs `body` up to `max_iterations` times while keeping the outer graph strictly
+    acyclic. Each iteration receives `iteration` (1-based) and `prev_report` in
+    `ctx.params`, along with the outer run's params. Stops early when `until(report)`
+    returns True (default: `not report.overall_outcome.is_blocking`).
+    """
+    if max_iterations < 1:
+        raise GraphError(f"Loop step {id!r}: max_iterations must be >= 1")
+    inner_runner = GraphRunner(body)
+    stop_fn = until or (lambda report: not report.overall_outcome.is_blocking)
+
+    def _run_loop(ctx: RunContext) -> StepResult:
+        history: list[dict[str, Any]] = []
+        last_report: RunReport | None = None
+        converged = False
+        for iteration in range(1, max_iterations + 1):
+            iter_params = {
+                **ctx.params,
+                "iteration": iteration,
+                "max_iterations": max_iterations,
+                "prev_report": last_report,
+            }
+            report = inner_runner.run(params=iter_params, max_workers=max_workers)
+            last_report = report
+            history.append({"iteration": iteration, **report.to_dict()})
+            if stop_fn(report):
+                converged = True
+                break
+
+        assert last_report is not None
+        if converged:
+            outcome = (
+                Outcome.INFO
+                if (len(history) > 1 or last_report.overall_outcome == Outcome.INFO)
+                else Outcome.PASS
+            )
+            summary = f"Converged in {len(history)}/{max_iterations} iteration(s)"
+        else:
+            outcome = (
+                Outcome.ERROR
+                if last_report.overall_outcome == Outcome.ERROR
+                else Outcome.FAIL
+            )
+            summary = f"Did not converge after {max_iterations} iteration(s)"
+        return StepResult(
+            outcome=outcome,
+            summary=summary,
+            data={"iterations": history, "converged": converged, "count": len(history)},
+        )
+
+    return Step(
+        id=id,
+        run=_run_loop,
+        needs=needs,
+        when=when,
+        always_run=always_run,
+        skip_on_upstream_skip=skip_on_upstream_skip,
+    )

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from dag_harness import GraphError, GraphRunner, Outcome, RunContext, Step, StepResult
 from dag_harness.examples import (
+    build_convergence_runner,
     build_data_runner,
     build_device_runner,
     build_release_runner,
@@ -141,53 +142,79 @@ class TestDeviceExample(unittest.TestCase):
 
 
 class TestReleaseExample(unittest.TestCase):
-    def test_advisory_does_not_block_build_or_deploy(self) -> None:
+    def test_advisory_does_not_block_gate_or_promotion(self) -> None:
         report = build_release_runner().run(
-            params={"ref": "v2.4.1", "deploy_staging": True, "low_sev_advisory": True},
-            max_workers=3,
+            params={"ref": "v2.4.1", "approved": True, "low_sev_advisory": True},
+            max_workers=4,
         )
         self.assertEqual(report.overall_outcome, Outcome.INFO)
         self.assertEqual(report.results["security_scan"].outcome, Outcome.INFO)
-        self.assertEqual(report.results["build_artifact"].outcome, Outcome.PASS)
-        self.assertEqual(report.results["smoke_test"].outcome, Outcome.PASS)
-        self.assertEqual(report.results["publish_summary"].data["reported_status"], "INFO")
+        self.assertEqual(report.results["promote_prod"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["notify"].data["reported_status"], "INFO")
 
-    def test_dry_run_skips_deploy_and_propagates_skip_to_smoke_test(self) -> None:
-        report = build_release_runner().run(params={"ref": "pr-412", "deploy_staging": False})
+    def test_dry_run_cascades_skip_across_deploy_chain(self) -> None:
+        report = build_release_runner().run(params={"ref": "pr-412", "approved": False})
         self.assertEqual(report.overall_outcome, Outcome.PASS)
-        self.assertEqual(report.results["deploy_staging"].outcome, Outcome.SKIPPED)
-        self.assertEqual(report.results["smoke_test"].outcome, Outcome.SKIPPED)
-        self.assertEqual(report.results["publish_summary"].outcome, Outcome.PASS)
+        for sid in ("approval_gate", "deploy_canary", "canary_soak", "promote_prod"):
+            self.assertEqual(report.results[sid].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["notify"].outcome, Outcome.PASS)
 
-    def test_integration_failure_blocks_build_but_publishes_summary(self) -> None:
+    def test_integration_failure_blocks_gate_but_notifies(self) -> None:
         report = build_release_runner().run(
-            params={"ref": "v2.4.2", "deploy_staging": True, "integration_fail": True},
+            params={"ref": "v2.4.2", "approved": True, "integration_fail": True},
         )
         self.assertEqual(report.overall_outcome, Outcome.FAIL)
-        self.assertEqual(report.results["build_artifact"].outcome, Outcome.SKIPPED)
-        self.assertEqual(report.results["publish_summary"].outcome, Outcome.PASS)
-        self.assertEqual(report.results["publish_summary"].data["reported_status"], "FAILED")
+        self.assertEqual(report.results["approval_gate"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["promote_prod"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["notify"].data["reported_status"], "FAILED")
 
 
 class TestDataExample(unittest.TestCase):
-    def test_drift_and_backfill_publish_with_info(self) -> None:
+    def test_multi_root_drift_publishes_with_info_and_skips_quarantine(self) -> None:
         report = build_data_runner().run(
-            params={"batch_id": "2026-12-13", "missing_rows": 15, "drift_score": 0.14},
-            max_workers=2,
+            params={"batch_id": "2026-12-13", "drift_score": 0.14},
+            max_workers=3,
         )
         self.assertEqual(report.overall_outcome, Outcome.INFO)
-        self.assertEqual(report.results["backfill_missing"].outcome, Outcome.INFO)
-        self.assertEqual(report.results["check_distribution"].outcome, Outcome.INFO)
-        self.assertEqual(report.results["publish_dataset"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["join_and_enrich"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["publish_warehouse"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["quarantine_batch"].outcome, Outcome.SKIPPED)
         self.assertEqual(report.results["cleanup_staging"].outcome, Outcome.PASS)
 
-    def test_schema_failure_blocks_publish_but_cleans_up_staging(self) -> None:
+    def test_corrupt_orders_quarantines_instead_of_publishing(self) -> None:
         report = build_data_runner().run(
-            params={"batch_id": "2026-12-13", "schema_invalid": True},
+            params={"batch_id": "2026-12-13", "orders_invalid": True},
+            max_workers=3,
         )
         self.assertEqual(report.overall_outcome, Outcome.FAIL)
-        self.assertEqual(report.results["publish_dataset"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["join_and_enrich"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["publish_warehouse"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["quarantine_batch"].outcome, Outcome.PASS)
         self.assertEqual(report.results["cleanup_staging"].outcome, Outcome.PASS)
+
+
+class TestConvergenceExample(unittest.TestCase):
+    def test_converges_on_first_try_with_pass(self) -> None:
+        report = build_convergence_runner().run(params={"converge_on_iteration": 1})
+        self.assertEqual(report.overall_outcome, Outcome.PASS)
+        self.assertEqual(report.results["converge_loop"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["converge_loop"].data["count"], 1)
+        self.assertEqual(report.results["certify_result"].outcome, Outcome.PASS)
+
+    def test_heals_on_second_iteration_with_info(self) -> None:
+        report = build_convergence_runner().run(params={"converge_on_iteration": 2})
+        self.assertEqual(report.overall_outcome, Outcome.INFO)
+        self.assertEqual(report.results["converge_loop"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["converge_loop"].data["count"], 2)
+        self.assertEqual(report.results["certify_result"].outcome, Outcome.PASS)
+
+    def test_exhausted_loop_blocks_certify_but_archives_report(self) -> None:
+        report = build_convergence_runner().run(params={"converge_on_iteration": 99})
+        self.assertEqual(report.overall_outcome, Outcome.FAIL)
+        self.assertEqual(report.results["converge_loop"].outcome, Outcome.FAIL)
+        self.assertEqual(report.results["converge_loop"].data["count"], 3)
+        self.assertEqual(report.results["certify_result"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["archive_report"].outcome, Outcome.PASS)
 
 
 if __name__ == "__main__":

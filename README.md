@@ -8,30 +8,32 @@ The core engine (`dag_harness.models`, `dag_harness.runner`) is completely domai
 
 - **`Outcome` (`pass`, `info`, `fail`, `skipped`, `error`)**:
   - `PASS`: clear pass.
-  - `INFO`: not a hard failure, but not a clean pass (e.g. advisory warning, fallback path taken, or soft threshold exceeded). Does **not** block downstream stages by default, and surfaces in `RunReport.overall_outcome`.
-  - `FAIL` / `ERROR`: blocking outcomes that skip normal downstream stages while still allowing `always_run=True` stages (diagnostics, reporting, cleanup) to execute.
+  - `INFO`: not a hard failure, but not a clean pass (e.g. advisory warning, fallback path taken, or converged after remediation). Does **not** block downstream stages by default, and surfaces in `RunReport.overall_outcome`.
+  - `FAIL` / `ERROR`: blocking outcomes that transitively skip normal downstream stages while still allowing `always_run=True` stages (diagnostics, quarantine, reporting, cleanup) to execute.
 - **Explicit data flow (`RunContext` + `StepResult`)**: each step returns an immutable `StepResult(outcome, summary, data={...})`. Downstream steps read upstream results via `ctx.outcome(step_id)` and `ctx.data(step_id, key)` instead of mutating shared globals.
 - **Static validation**: `GraphRunner` validates missing dependencies, duplicate IDs, and cycles before executing a single step.
-- **Branching, retries, and parallelism**:
+- **Control-flow primitives**:
   - `when=lambda ctx: ...` gates conditional stages.
-  - `skip_on_upstream_skip=True` propagates gate skips cleanly when needed.
-  - `max_attempts=N` handles bounded retries without introducing cycles.
+  - `skip_on_upstream_skip=True` cascades gate skips cleanly through a chain without failing.
+  - `max_attempts=N` handles single-step bounded retries.
+  - `loop_step(body=..., max_iterations=N)` runs a bounded multi-step sub-DAG loop while keeping the outer graph strictly acyclic.
   - `max_workers > 1` executes independent ready frontier steps concurrently.
   - `trace_path=...` writes a per-step JSONL execution log.
 
 ## Included Examples (`src/dag_harness/examples/`)
 
-Three different domains modeled on the exact same `GraphRunner`:
+Four distinct DAG topologies modeled on the exact same `GraphRunner`:
 
-| Example | Module | What it models |
+| Example | Topology Pattern | Module |
 |---|---|---|
-| `device` | `examples/device_validation.py` | Hardware/OS validation: device probe → conditional OS upgrade or downgrade → boot verify → software deploy → parallel functional & telemetry checks → diagnostics on fail/info → always-run teardown |
-| `release` | `examples/release_pipeline.py` | CI/CD release validation: lint/typecheck → parallel unit, integration, and security scan (`INFO` advisory) → build → conditional staging deploy → smoke test (`skip_on_upstream_skip`, retries) → always-run summary report |
-| `data` | `examples/data_pipeline.py` | Data quality pipeline: fetch batch → schema validation → conditional backfill (`INFO`) → parallel freshness & distribution drift checks (`INFO` vs `FAIL`) → dataset publish → always-run staging cleanup |
+| `device` | Exclusive branch (`upgrade` XOR `downgrade`) + rejoin + diagnostics/teardown | `examples/device_validation.py` |
+| `release` | 4-way parallel fan-out + approval gate + skip-propagation cascade | `examples/release_pipeline.py` |
+| `data` | 3 independent parallel roots + multi-way join + `publish` vs. `quarantine` fork | `examples/data_pipeline.py` |
+| `convergence` | Bounded multi-step loop (`apply` → `verify` → `remediate`, max 3 iterations) | `examples/convergence_loop.py` |
 
 ### Example DAG Shapes
 
-**`device` (`examples/device_validation.py`)**
+**1. `device` — Exclusive branch + rejoin**
 ```text
 probe_device
  ├──> upgrade_os   (when os_action == "upgrade", max_attempts=2)
@@ -44,27 +46,38 @@ probe_device
                                     └──> teardown_device (always_run)
 ```
 
-**`release` (`examples/release_pipeline.py`)**
+**2. `release` — Wide fan-out + gate + skip cascade**
 ```text
-lint_and_typecheck
+prepare
+ ├──> lint
  ├──> unit_tests
  ├──> integration_tests
  └──> security_scan (may return INFO advisory)
-        └──> build_artifact
-               └──> deploy_staging (when deploy_staging=True)
-                      └──> smoke_test (skip_on_upstream_skip, max_attempts=2)
-                             └──> publish_summary (always_run)
+        └──> approval_gate (when approved=True)
+               └──> deploy_canary (skip_on_upstream_skip)
+                      └──> canary_soak (skip_on_upstream_skip, max_attempts=2)
+                             └──> promote_prod (skip_on_upstream_skip)
+                                    └──> notify (always_run)
 ```
 
-**`data` (`examples/data_pipeline.py`)**
+**3. `data` — Independent parallel roots + multi-way join + quarantine fork**
 ```text
-fetch_batch
- └──> validate_schema
-        └──> backfill_missing (when missing_rows > 0, returns INFO)
-               ├──> check_freshness
-               └──> check_distribution (INFO on soft drift, FAIL on hard breach)
-                      └──> publish_dataset
-                             └──> cleanup_staging (always_run)
+fetch_orders    ──> validate_orders ──┐
+fetch_users     ──> validate_users  ──┼──> join_and_enrich (may return INFO drift)
+fetch_inventory ──────────────────────┘      ├──> publish_warehouse
+                                             └──> quarantine_batch (always_run, when any_failed)
+                                                    └──> cleanup_staging (always_run)
+```
+
+**4. `convergence` — Bounded multi-step loop (`loop_step`)**
+```text
+seed_environment
+ └──> converge_loop (max_iterations=3; INFO if healed on retry, FAIL if exhausted)
+        │   ┌─ inner DAG per iteration ──────────────────────────────┐
+        │   │ apply_state ─> run_verification ─> remediate (on fail) │
+        │   └────────────────────────────────────────────────────────┘
+        └──> certify_result
+               └──> archive_report (always_run)
 ```
 
 ## Quick Start
@@ -73,13 +86,13 @@ fetch_batch
 # List all examples and preset scenarios
 uv run dag-harness --list
 
-# Run examples across domains
-uv run dag-harness --example device --scenario upgrade
+# Run each topology
 uv run dag-harness --example device --scenario downgrade --workers 2
-uv run dag-harness --example release --scenario advisory --workers 3
 uv run dag-harness --example release --scenario dry_run
-uv run dag-harness --example data --scenario drift --workers 2
-uv run dag-harness --example data --scenario corrupt --trace /tmp/run.jsonl
+uv run dag-harness --example release --scenario advisory --workers 4
+uv run dag-harness --example data --scenario corrupt --workers 3
+uv run dag-harness --example convergence --scenario healed
+uv run dag-harness --example convergence --scenario exhausted --trace /tmp/run.jsonl
 
 # Run the unittest suite
 uv run python -m unittest discover -s tests -v

@@ -1,8 +1,11 @@
-"""Example 3: Data ingestion and quality validation pipeline.
+"""Example 3: Multi-root parallel ingestion + multi-way join + quarantine fork.
 
-Demonstrates conditional backfill, parallel freshness + distribution checks,
-advisory drift surfaced as INFO vs. hard threshold breach as FAIL, and
-always-run staging cleanup.
+Topology:
+  fetch_orders    -> validate_orders ─┐
+  fetch_users     -> validate_users  ─┼─> join_and_enrich ─┬─> publish_warehouse
+  fetch_inventory ────────────────────┘                    └─> quarantine_batch (always_run, when any_failed)
+                                                                      │
+                                       cleanup_staging (always_run) <─┴─ (needs publish_warehouse, quarantine_batch)
 """
 
 from __future__ import annotations
@@ -13,104 +16,117 @@ from ..models import Outcome, RunContext, Step, StepResult
 from ..runner import GraphRunner
 
 DATA_SCENARIOS: dict[str, dict[str, Any]] = {
-    "clean": {"batch_id": "2026-12-13", "missing_rows": 0, "drift_score": 0.02},
-    "drift": {"batch_id": "2026-12-13", "missing_rows": 15, "drift_score": 0.14},
-    "corrupt": {"batch_id": "2026-12-13", "missing_rows": 0, "schema_invalid": True},
+    "clean": {"batch_id": "2026-12-13", "drift_score": 0.02},
+    "drift": {"batch_id": "2026-12-13", "drift_score": 0.14},
+    "corrupt": {"batch_id": "2026-12-13", "orders_invalid": True},
 }
 
 
-def fetch_batch(ctx: RunContext) -> StepResult:
+def fetch_orders(ctx: RunContext) -> StepResult:
     batch_id = str(ctx.params.get("batch_id", "latest"))
-    missing = int(ctx.params.get("missing_rows", 0))
     return StepResult(
         outcome=Outcome.PASS,
-        summary=f"Fetched batch {batch_id} (missing_rows={missing})",
-        data={"batch_id": batch_id, "missing_rows": missing},
+        summary=f"Fetched orders feed ({batch_id})",
+        data={"rows": 1200, "batch_id": batch_id},
     )
 
 
-def validate_schema(ctx: RunContext) -> StepResult:
-    if ctx.params.get("schema_invalid"):
+def fetch_users(ctx: RunContext) -> StepResult:
+    batch_id = str(ctx.params.get("batch_id", "latest"))
+    return StepResult(
+        outcome=Outcome.PASS,
+        summary=f"Fetched users feed ({batch_id})",
+        data={"rows": 450},
+    )
+
+
+def fetch_inventory(ctx: RunContext) -> StepResult:
+    batch_id = str(ctx.params.get("batch_id", "latest"))
+    return StepResult(
+        outcome=Outcome.PASS,
+        summary=f"Fetched inventory snapshot ({batch_id})",
+        data={"rows": 800},
+    )
+
+
+def validate_orders(ctx: RunContext) -> StepResult:
+    if ctx.params.get("orders_invalid"):
         return StepResult(
             outcome=Outcome.FAIL,
-            summary="Schema check failed: required column 'event_ts' missing",
+            summary="Orders schema check failed: missing required 'order_id' column",
         )
-    return StepResult(outcome=Outcome.PASS, summary="Schema matches expected contract")
+    return StepResult(outcome=Outcome.PASS, summary="Orders feed schema valid")
 
 
-def backfill_missing(ctx: RunContext) -> StepResult:
-    missing = ctx.data("fetch_batch", "missing_rows")
-    return StepResult(
-        outcome=Outcome.INFO,
-        summary=f"Backfilled {missing} missing rows from secondary source",
-        data={"backfilled_rows": missing},
+def validate_users(_: RunContext) -> StepResult:
+    return StepResult(outcome=Outcome.PASS, summary="Users feed schema valid")
+
+
+def join_and_enrich(ctx: RunContext) -> StepResult:
+    total = (
+        ctx.data("fetch_orders", "rows", 0)
+        + ctx.data("fetch_users", "rows", 0)
+        + ctx.data("fetch_inventory", "rows", 0)
     )
-
-
-def check_freshness(ctx: RunContext) -> StepResult:
-    batch_id = ctx.data("fetch_batch", "batch_id")
-    return StepResult(
-        outcome=Outcome.PASS,
-        summary=f"Batch {batch_id} meets freshness SLA",
-    )
-
-
-def check_distribution(ctx: RunContext) -> StepResult:
     drift = float(ctx.params.get("drift_score", 0.0))
-    if drift >= 0.30:
-        return StepResult(
-            outcome=Outcome.FAIL,
-            summary=f"Distribution drift {drift:.2f} exceeded hard limit (0.30)",
-            data={"drift_score": drift},
-        )
     if drift >= 0.10:
         return StepResult(
             outcome=Outcome.INFO,
-            summary=f"Distribution drift {drift:.2f} exceeded advisory threshold (0.10)",
-            data={"drift_score": drift},
+            summary=f"Joined {total} rows (advisory drift={drift:.2f} >= 0.10)",
+            data={"total_rows": total, "drift_score": drift},
         )
     return StepResult(
         outcome=Outcome.PASS,
-        summary=f"Distribution drift {drift:.2f} within nominal bounds",
-        data={"drift_score": drift},
+        summary=f"Joined {total} rows (drift={drift:.2f})",
+        data={"total_rows": total, "drift_score": drift},
     )
 
 
-def publish_dataset(ctx: RunContext) -> StepResult:
-    batch_id = ctx.data("fetch_batch", "batch_id")
+def publish_warehouse(ctx: RunContext) -> StepResult:
+    batch_id = ctx.data("fetch_orders", "batch_id")
     return StepResult(
         outcome=Outcome.PASS,
-        summary=f"Published validated dataset for batch {batch_id}",
+        summary=f"Published enriched dataset for {batch_id} to warehouse",
+    )
+
+
+def quarantine_batch(ctx: RunContext) -> StepResult:
+    batch_id = ctx.data("fetch_orders", "batch_id")
+    return StepResult(
+        outcome=Outcome.PASS,
+        summary=f"Moved failed batch {batch_id} to quarantine bucket",
+        data={"quarantined": True},
     )
 
 
 def cleanup_staging(_: RunContext) -> StepResult:
-    return StepResult(
-        outcome=Outcome.PASS,
-        summary="Removed temporary staging tables",
-    )
+    return StepResult(outcome=Outcome.PASS, summary="Dropped temporary staging tables")
 
 
 def build_data_runner() -> GraphRunner:
     return GraphRunner([
-        Step(id="fetch_batch", run=fetch_batch),
-        Step(id="validate_schema", needs=("fetch_batch",), run=validate_schema),
+        # Three independent root nodes (no shared root)
+        Step(id="fetch_orders", run=fetch_orders),
+        Step(id="fetch_users", run=fetch_users),
+        Step(id="fetch_inventory", run=fetch_inventory),
+        Step(id="validate_orders", needs=("fetch_orders",), run=validate_orders),
+        Step(id="validate_users", needs=("fetch_users",), run=validate_users),
         Step(
-            id="backfill_missing",
-            needs=("validate_schema",),
-            when=lambda ctx: ctx.data("fetch_batch", "missing_rows", 0) > 0,
-            run=backfill_missing,
+            id="join_and_enrich",
+            needs=("validate_orders", "validate_users", "fetch_inventory"),
+            run=join_and_enrich,
         ),
-        Step(id="check_freshness", needs=("backfill_missing",), run=check_freshness),
-        Step(id="check_distribution", needs=("backfill_missing",), run=check_distribution),
+        Step(id="publish_warehouse", needs=("join_and_enrich",), run=publish_warehouse),
         Step(
-            id="publish_dataset",
-            needs=("check_freshness", "check_distribution"),
-            run=publish_dataset,
+            id="quarantine_batch",
+            needs=("join_and_enrich",),
+            always_run=True,
+            when=lambda ctx: ctx.any_failed(),
+            run=quarantine_batch,
         ),
         Step(
             id="cleanup_staging",
-            needs=("publish_dataset",),
+            needs=("publish_warehouse", "quarantine_batch"),
             always_run=True,
             run=cleanup_staging,
         ),

@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from .examples import (
+    CONVERGENCE_SCENARIOS,
     DATA_SCENARIOS,
     DEVICE_SCENARIOS,
     RELEASE_SCENARIOS,
+    build_convergence_runner,
     build_data_runner,
     build_device_runner,
     build_release_runner,
@@ -21,6 +23,7 @@ EXAMPLES: dict[str, tuple[Callable[[], GraphRunner], dict[str, dict[str, Any]], 
     "device": (build_device_runner, DEVICE_SCENARIOS, "upgrade"),
     "release": (build_release_runner, RELEASE_SCENARIOS, "advisory"),
     "data": (build_data_runner, DATA_SCENARIOS, "drift"),
+    "convergence": (build_convergence_runner, CONVERGENCE_SCENARIOS, "healed"),
 }
 
 
@@ -65,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
             sc_list = ", ".join(
                 f"{k}*" if k == default_sc else k for k in sorted(scenarios)
             )
-            print(f"  {name:<10} scenarios: {sc_list}")
+            print(f"  {name:<12} scenarios: {sc_list}")
         return 0
 
     builder, scenarios, default_scenario = EXAMPLES[args.example]
