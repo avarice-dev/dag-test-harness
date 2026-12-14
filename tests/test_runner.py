@@ -5,7 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dag_harness import GraphError, GraphRunner, Outcome, RunContext, Step, StepResult
+from dag_harness import (
+    REPORT_SCHEMA_VERSION,
+    GraphError,
+    GraphRunner,
+    Outcome,
+    RunContext,
+    Step,
+    StepResult,
+)
 from dag_harness.examples import (
     build_convergence_runner,
     build_data_runner,
@@ -32,6 +40,91 @@ class TestGraphValidation(unittest.TestCase):
                 Step(id="a", needs=("b",), run=lambda _: StepResult(Outcome.PASS)),
                 Step(id="b", needs=("a",), run=lambda _: StepResult(Outcome.PASS)),
             ])
+
+    def test_rejects_consumes_from_non_ancestor(self) -> None:
+        with self.assertRaises(GraphError):
+            GraphRunner([
+                Step(id="a", produces=("x",), run=lambda _: StepResult(Outcome.PASS, data={"x": 1})),
+                Step(id="b", consumes=(("a", "x"),), run=lambda _: StepResult(Outcome.PASS)),
+            ])
+
+    def test_rejects_consumes_undeclared_key(self) -> None:
+        with self.assertRaises(GraphError):
+            GraphRunner([
+                Step(id="a", produces=("x",), run=lambda _: StepResult(Outcome.PASS, data={"x": 1})),
+                Step(
+                    id="b",
+                    needs=("a",),
+                    consumes=(("a", "missing_key"),),
+                    run=lambda _: StepResult(Outcome.PASS),
+                ),
+            ])
+
+
+class TestContractsObserversAndJson(unittest.TestCase):
+    def test_runtime_produces_violation_becomes_error_and_blocks(self) -> None:
+        runner = GraphRunner([
+            Step(
+                id="producer",
+                produces=("token",),
+                run=lambda _: StepResult(Outcome.PASS, "forgot token", data={}),
+            ),
+            Step(
+                id="consumer",
+                needs=("producer",),
+                consumes=(("producer", "token"),),
+                run=lambda _: StepResult(Outcome.PASS),
+            ),
+        ])
+        report = runner.run()
+        self.assertEqual(report.results["producer"].outcome, Outcome.ERROR)
+        self.assertIn("token", report.results["producer"].summary)
+        self.assertEqual(report.results["consumer"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.overall_outcome, Outcome.ERROR)
+
+    def test_custom_observer_receives_start_and_end_events(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        class Recorder:
+            def on_step_start(self, step: Step) -> None:
+                events.append(("start", step.id))
+
+            def on_step_end(self, step: Step, result: StepResult) -> None:
+                events.append(("end", f"{step.id}:{result.outcome.value}"))
+
+        runner = GraphRunner([
+            Step(id="one", run=lambda _: StepResult(Outcome.PASS)),
+            Step(id="two", needs=("one",), run=lambda _: StepResult(Outcome.INFO)),
+        ])
+        runner.run(observers=[Recorder()])
+        self.assertEqual(
+            events,
+            [("start", "one"), ("end", "one:pass"), ("start", "two"), ("end", "two:info")],
+        )
+
+    def test_report_and_topology_json_serialization(self) -> None:
+        runner = GraphRunner([
+            Step(id="a", produces=("k",), run=lambda _: StepResult(Outcome.PASS, data={"k": 42})),
+            Step(
+                id="b",
+                needs=("a",),
+                consumes=(("a", "k"),),
+                run=lambda ctx: StepResult(Outcome.PASS, data={"v": ctx.data("a", "k")}),
+            ),
+        ])
+        topo = runner.to_dict()
+        self.assertEqual(topo["steps"][0]["produces"], ["k"])
+        self.assertEqual(topo["steps"][1]["consumes"], [["a", "k"]])
+
+        report = runner.run()
+        parsed = json.loads(report.to_json())
+        self.assertEqual(parsed["schema_version"], REPORT_SCHEMA_VERSION)
+        self.assertEqual(parsed["overall_outcome"], "pass")
+        self.assertEqual(parsed["steps"]["b"]["data"]["v"], 42)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            report.write_json(out)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), parsed)
 
 
 class TestRunnerSemantics(unittest.TestCase):

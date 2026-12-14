@@ -1,18 +1,49 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
-from .models import Outcome, RunContext, RunReport, Step, StepResult
+from .models import Outcome, RunContext, RunObserver, RunReport, Step, StepResult
 
 
 class GraphError(ValueError):
-    """Raised when the step graph is invalid (cycles, unknown deps, duplicates)."""
+    """Raised when the step graph or its data contracts are invalid."""
+
+
+class JsonlTraceObserver:
+    """Built-in RunObserver that appends one JSON line per completed step."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._fh: Any = None
+
+    def __enter__(self) -> JsonlTraceObserver:
+        self._fh = self._path.open("w", encoding="utf-8")
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def on_step_start(self, step: Step) -> None:
+        return None
+
+    def on_step_end(self, step: Step, result: StepResult) -> None:
+        if self._fh is None:
+            return
+        record = {"step_id": step.id, **result.to_dict()}
+        with self._lock:
+            self._fh.write(json.dumps(record) + "\n")
+            self._fh.flush()
 
 
 class GraphRunner:
@@ -30,8 +61,43 @@ class GraphRunner:
             self._steps[step.id] = step
         self.validate()
 
+    @property
+    def steps(self) -> Mapping[str, Step]:
+        """Read-only view of registered steps keyed by step id."""
+        return MappingProxyType(self._steps)
+
+    def ancestors(self, step_id: str) -> frozenset[str]:
+        """Return all transitive upstream dependency IDs for `step_id`."""
+        if step_id not in self._steps:
+            raise GraphError(f"Unknown step id: {step_id!r}")
+        seen: set[str] = set()
+        stack = list(self._steps[step_id].needs)
+        while stack:
+            cur = stack.pop()
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(self._steps[cur].needs)
+        return frozenset(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the static graph topology and declared data contracts."""
+        return {
+            "steps": [
+                {
+                    "id": s.id,
+                    "needs": list(s.needs),
+                    "always_run": s.always_run,
+                    "skip_on_upstream_skip": s.skip_on_upstream_skip,
+                    "max_attempts": s.max_attempts,
+                    "produces": list(s.produces),
+                    "consumes": [list(pair) for pair in s.consumes],
+                }
+                for s in self._steps.values()
+            ]
+        }
+
     def validate(self) -> None:
-        """Fail fast on unknown dependencies or cycles before running any step."""
+        """Fail fast on unknown deps, cycles, or broken produces/consumes contracts."""
         for step in self._steps.values():
             for dep in step.needs:
                 if dep not in self._steps:
@@ -40,10 +106,30 @@ class GraphRunner:
                     )
         sorter = self._build_sorter()
         try:
-            # Exhausting static_order() validates acyclicity.
             list(sorter.static_order())
         except CycleError as exc:
             raise GraphError(f"Cycle detected in test graph: {exc}") from exc
+
+        # Validate static data contracts (`consumes` must reference a strict ancestor
+        # and, if that ancestor declares `produces`, the key must be declared there).
+        for step in self._steps.values():
+            anc = self.ancestors(step.id)
+            for src_id, key in step.consumes:
+                if src_id not in self._steps:
+                    raise GraphError(
+                        f"Step {step.id!r} consumes ({src_id!r}, {key!r}) from unknown step"
+                    )
+                if src_id not in anc:
+                    raise GraphError(
+                        f"Step {step.id!r} consumes ({src_id!r}, {key!r}), "
+                        f"but {src_id!r} is not an upstream ancestor"
+                    )
+                src = self._steps[src_id]
+                if src.produces and key not in src.produces:
+                    raise GraphError(
+                        f"Step {step.id!r} consumes key {key!r} from {src_id!r}, "
+                        f"which only declares produces={list(src.produces)}"
+                    )
 
     def _build_sorter(self) -> TopologicalSorter[str]:
         graph = {sid: step.needs for sid, step in self._steps.items()}
@@ -55,6 +141,7 @@ class GraphRunner:
         *,
         max_workers: int = 1,
         trace_path: Path | None = None,
+        observers: Sequence[RunObserver] = (),
     ) -> RunReport:
         """Execute the DAG. Set max_workers > 1 to run independent steps in parallel."""
         if max_workers < 1:
@@ -67,43 +154,52 @@ class GraphRunner:
         blocked_steps: set[str] = set()
         order: list[str] = []
 
-        trace_file = trace_path.open("w", encoding="utf-8") if trace_path else None
+        trace_obs = JsonlTraceObserver(trace_path) if trace_path else None
+        active_observers: list[RunObserver] = list(observers)
+        if trace_obs is not None:
+            trace_obs.__enter__()
+            active_observers.append(trace_obs)
+
         try:
             while sorter.is_active():
                 ready = sorter.get_ready()
                 if max_workers == 1 or len(ready) == 1:
                     for sid in ready:
+                        step = self._steps[sid]
+                        self._notify_start(active_observers, step)
                         res, is_blocked = self._execute_step(
-                            self._steps[sid], RunContext(params, results), blocked_steps
+                            step, RunContext(params, results), blocked_steps
                         )
                         results[sid] = res
                         if is_blocked:
                             blocked_steps.add(sid)
                         order.append(sid)
-                        self._write_trace(trace_file, sid, res)
+                        self._notify_end(active_observers, step, res)
                         sorter.done(sid)
                 else:
                     snapshot = RunContext(params, results).snapshot()
                     blocked_snapshot = frozenset(blocked_steps)
                     with ThreadPoolExecutor(max_workers=min(max_workers, len(ready))) as pool:
-                        futures = {
-                            pool.submit(
-                                self._execute_step, self._steps[sid], snapshot, blocked_snapshot
-                            ): sid
-                            for sid in ready
-                        }
+                        futures = {}
+                        for sid in ready:
+                            step = self._steps[sid]
+                            self._notify_start(active_observers, step)
+                            futures[
+                                pool.submit(self._execute_step, step, snapshot, blocked_snapshot)
+                            ] = sid
                         for fut in as_completed(futures):
                             sid = futures[fut]
+                            step = self._steps[sid]
                             res, is_blocked = fut.result()
                             results[sid] = res
                             if is_blocked:
                                 blocked_steps.add(sid)
                             order.append(sid)
-                            self._write_trace(trace_file, sid, res)
+                            self._notify_end(active_observers, step, res)
                             sorter.done(sid)
         finally:
-            if trace_file is not None:
-                trace_file.close()
+            if trace_obs is not None:
+                trace_obs.__exit__(None, None, None)
 
         return RunReport(results=results, execution_order=tuple(order))
 
@@ -160,7 +256,7 @@ class GraphRunner:
                     False,
                 )
 
-        # 3. Execute with bounded retries on blocking outcomes
+        # 3. Execute with bounded retries on blocking outcomes + runtime contract check
         start = time.perf_counter()
         last_result: StepResult | None = None
         for attempt in range(1, step.max_attempts + 1):
@@ -171,6 +267,14 @@ class GraphRunner:
                     outcome=Outcome.ERROR,
                     summary=f"{type(exc).__name__}: {exc}",
                 )
+            if res.outcome in (Outcome.PASS, Outcome.INFO) and step.produces:
+                missing = [k for k in step.produces if k not in res.data]
+                if missing:
+                    res = StepResult(
+                        outcome=Outcome.ERROR,
+                        summary=f"Contract violation: missing required output key(s): {', '.join(missing)}",
+                        data=res.data,
+                    )
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             last_result = StepResult(
                 outcome=res.outcome,
@@ -185,12 +289,14 @@ class GraphRunner:
         return last_result, True
 
     @staticmethod
-    def _write_trace(fh: Any, step_id: str, res: StepResult) -> None:
-        if fh is None:
-            return
-        record = {"step_id": step_id, **res.to_dict()}
-        fh.write(json.dumps(record) + "\n")
-        fh.flush()
+    def _notify_start(observers: Sequence[RunObserver], step: Step) -> None:
+        for obs in observers:
+            obs.on_step_start(step)
+
+    @staticmethod
+    def _notify_end(observers: Sequence[RunObserver], step: Step, result: StepResult) -> None:
+        for obs in observers:
+            obs.on_step_end(step, result)
 
 
 def loop_step(
@@ -263,4 +369,5 @@ def loop_step(
         when=when,
         always_run=always_run,
         skip_on_upstream_skip=skip_on_upstream_skip,
+        produces=("iterations", "converged", "count"),
     )

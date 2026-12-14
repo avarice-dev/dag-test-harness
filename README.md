@@ -2,6 +2,8 @@
 
 Multi-stage test suites often accumulate ad-hoc flags, shared mutable state, and fragile `try/finally` blocks as branches, retries, and cleanup steps grow. `dag-test-harness` models each suite as a directed acyclic graph on Python's stdlib `graphlib.TopologicalSorter` with zero external runtime dependencies and `uv` project management.
 
+The core engine is domain-agnostic; for writing custom pipelines, contracts, observers, and JSON exports, see [docs/extensibility.md](docs/extensibility.md).
+
 ## Outcomes and Data Flow
 
 Every step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`, `ctx.data(id, key)`) and returns an immutable **StepResult** (`outcome`, `summary`, `data`).
@@ -11,30 +13,37 @@ Every step receives a read-only **RunContext** (`ctx.params`, `ctx.outcome(id)`,
 | `PASS` | No | `PASS` (if no higher-severity outcome) | Clean check pass |
 | `INFO` | No | `INFO` (if no `FAIL`/`ERROR`) | Non-fatal advisory, fallback path, or healed retry |
 | `FAIL` | Yes (transitive) | `FAIL` (if no `ERROR`) | Hard test or assertion failure |
-| `ERROR` | Yes (transitive) | `ERROR` | Unhandled exception in a step or gate |
+| `ERROR` | Yes (transitive) | `ERROR` | Unhandled exception or contract violation |
 | `SKIPPED` | Only if `skip_on_upstream_skip=True` | `SKIPPED` only if every step skipped | Gate returned `False` or upstream failed |
 
-## Control-Flow Primitives
+## Control-Flow and Extensibility Primitives
 
 | Primitive | Scope | Behavior |
 |---|---|---|
 | `needs=("a", "b")` | `Step` | Declares upstream dependencies; `GraphRunner` rejects missing IDs, duplicates, and cycles before running |
+| `produces` / `consumes` | `Step` | Static ancestor/key contract check at graph build time + runtime output check on `PASS`/`INFO` |
 | `when=lambda ctx: ...` | `Step` | Skips the step when `False` without marking it failed |
 | `skip_on_upstream_skip=True` | `Step` | Cascades an upstream gate skip down a chain without failing the run |
 | `always_run=True` | `Step` | Runs even after upstream `FAIL`/`ERROR` (teardown, diagnostics, quarantine, notifications) |
 | `max_attempts=N` | `Step` | Bounded single-step retries on blocking outcomes |
 | `loop_step(body=..., max_iterations=N)` | `runner` | Bounded multi-step sub-DAG loop (`PASS` on try 1, `INFO` if healed on retry, `FAIL` if exhausted) while keeping the outer graph acyclic |
+| `observers=[...]` / `trace_path` | `GraphRunner.run` | Pluggable `RunObserver` hooks (`on_step_start`, `on_step_end`) and built-in `JsonlTraceObserver` |
 | `max_workers=N` | `GraphRunner.run` | Runs independent ready frontier steps concurrently (`ThreadPoolExecutor`) |
-| `trace_path=Path(...)` | `GraphRunner.run` | Appends one JSON record per completed step (JSONL) |
+| `report.to_json()` / `runner.to_dict()` | `RunReport` / `GraphRunner` | Versioned JSON run reports (`schema_version = "1"`) and static topology export |
 
 ```python
 from dag_harness import GraphRunner, Outcome, Step, StepResult
 
 runner = GraphRunner([
-    Step(id="probe", run=lambda ctx: StepResult(Outcome.PASS, data={"ready": True})),
+    Step(
+        id="probe",
+        produces=("ready",),
+        run=lambda ctx: StepResult(Outcome.PASS, data={"ready": True}),
+    ),
     Step(
         id="check",
         needs=("probe",),
+        consumes=(("probe", "ready"),),
         when=lambda ctx: ctx.data("probe", "ready", False),
         run=lambda ctx: StepResult(Outcome.INFO, "advisory threshold exceeded"),
     ),
@@ -52,7 +61,7 @@ print(report.overall_outcome)  # Outcome.INFO
 
 ## Example Topologies
 
-Four distinct graph shapes are bundled under [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) using the same `GraphRunner`:
+Four reference pipelines are bundled under [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) to demonstrate distinct graph shapes on the same `GraphRunner`:
 
 | Example | Topology | Source |
 |---|---|---|
@@ -63,65 +72,53 @@ Four distinct graph shapes are bundled under [`src/dag_harness/examples/`](src/d
 
 ### 1. `device` — Exclusive Branch and Rejoin
 
-```mermaid
-flowchart LR
-    probe["probe_device"] --> up["upgrade_os (when upgrade)"]
-    probe --> down["downgrade_os (when downgrade / INFO)"]
-    up --> verify["verify_os_ready (retries)"]
-    down --> verify
-    verify --> deploy["deploy_software"]
-    deploy --> func["check_functional"]
-    deploy --> telem["check_telemetry (INFO)"]
-    func --> diag["collect_diagnostics (always_run, fail|info)"]
-    telem --> diag
-    diag --> tear["teardown_device (always_run)"]
+```text
+probe_device
+ ├──> upgrade_os   (when os_action == "upgrade", max_attempts=2)
+ └──> downgrade_os (when os_action == "downgrade", max_attempts=2, may return INFO)
+        └──> verify_os_ready (max_attempts=2)
+               └──> deploy_software
+                      ├──> check_functional
+                      └──> check_telemetry (may return INFO)
+                             └──> collect_diagnostics (always_run, when fail or info)
+                                    └──> teardown_device (always_run)
 ```
 
 ### 2. `release` — Wide Fan-Out, Gate, and Skip Cascade
 
-```mermaid
-flowchart LR
-    prep["prepare"] --> lint["lint"]
-    prep --> unit["unit_tests"]
-    prep --> integ["integration_tests"]
-    prep --> sec["security_scan (INFO)"]
-    lint --> gate["approval_gate (when approved)"]
-    unit --> gate
-    integ --> gate
-    sec --> gate
-    gate --> canary["deploy_canary (skip cascade)"]
-    canary --> soak["canary_soak (skip cascade, retries)"]
-    soak --> prod["promote_prod (skip cascade)"]
-    prod --> notify["notify (always_run)"]
+```text
+prepare
+ ├──> lint
+ ├──> unit_tests
+ ├──> integration_tests
+ └──> security_scan (may return INFO advisory)
+        └──> approval_gate (when approved=True)
+               └──> deploy_canary (skip_on_upstream_skip)
+                      └──> canary_soak (skip_on_upstream_skip, max_attempts=2)
+                             └──> promote_prod (skip_on_upstream_skip)
+                                    └──> notify (always_run)
 ```
 
 ### 3. `data` — Independent Parallel Roots and Quarantine Fork
 
-```mermaid
-flowchart LR
-    fo["fetch_orders"] --> vo["validate_orders"]
-    fu["fetch_users"] --> vu["validate_users"]
-    fi["fetch_inventory"] --> join["join_and_enrich (INFO drift)"]
-    vo --> join
-    vu --> join
-    join --> pub["publish_warehouse"]
-    join --> quar["quarantine_batch (always_run, when failed)"]
-    pub --> clean["cleanup_staging (always_run)"]
-    quar --> clean
+```text
+fetch_orders    ──> validate_orders ──┐
+fetch_users     ──> validate_users  ──┼──> join_and_enrich (may return INFO drift)
+fetch_inventory ──────────────────────┘      ├──> publish_warehouse
+                                             └──> quarantine_batch (always_run, when any_failed)
+                                                    └──> cleanup_staging (always_run)
 ```
 
 ### 4. `convergence` — Bounded Multi-Step Loop (`loop_step`)
 
-```mermaid
-flowchart LR
-    seed["seed_environment"] --> loop["converge_loop (max 3 iterations)"]
-    subgraph inner ["Inner DAG per iteration"]
-        apply["apply_state"] --> ver["run_verification"]
-        ver --> rem["remediate (always_run, when failed)"]
-    end
-    loop -.-> inner
-    loop --> cert["certify_result"]
-    cert --> arch["archive_report (always_run)"]
+```text
+seed_environment
+ └──> converge_loop (max_iterations=3; INFO if healed on retry, FAIL if exhausted)
+        │   ┌─ inner DAG per iteration ──────────────────────────────┐
+        │   │ apply_state ─> run_verification ─> remediate (on fail) │
+        │   └────────────────────────────────────────────────────────┘
+        └──> certify_result
+               └──> archive_report (always_run)
 ```
 
 ## Quick Start and CLI Reference
@@ -133,7 +130,7 @@ uv run dag-harness --list
 # Run examples
 uv run dag-harness --example device --scenario downgrade --workers 2
 uv run dag-harness --example release --scenario dry_run
-uv run dag-harness --example data --scenario corrupt --workers 3
+uv run dag-harness --example data --scenario corrupt --workers 3 --json
 uv run dag-harness --example convergence --scenario healed --trace /tmp/run.jsonl
 
 # Run the unittest suite
@@ -145,6 +142,7 @@ uv run python -m unittest discover -s tests -v
 ```text
 usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
                    [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
+                   [--json]
 
 Run example graphlib-based DAG test pipelines.
 
@@ -158,6 +156,7 @@ options:
   --workers WORKERS     Max concurrent workers for independent stages
                         (default: 1)
   --trace TRACE         Optional path to write per-step JSONL execution trace
+  --json                Emit the final RunReport as JSON to stdout
 ```
 
 `uv run dag-harness --list`:
@@ -175,11 +174,12 @@ Exit code is `0` for `PASS`, `INFO`, and `SKIPPED`, and `1` for `FAIL` or `ERROR
 
 | Path | Purpose |
 |---|---|
-| [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunReport` |
-| [`src/dag_harness/runner.py`](src/dag_harness/runner.py) | `GraphRunner`, `GraphError`, `loop_step` |
-| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Four example DAG topologies (`device`, `release`, `data`, `convergence`) |
+| [`src/dag_harness/models.py`](src/dag_harness/models.py) | `Outcome`, `StepResult`, `RunContext`, `Step`, `RunObserver`, `RunReport` |
+| [`src/dag_harness/runner.py`](src/dag_harness/runner.py) | `GraphRunner`, `GraphError`, `JsonlTraceObserver`, `loop_step` |
+| [`src/dag_harness/examples/`](src/dag_harness/examples/__init__.py) | Four reference DAG topologies (`device`, `release`, `data`, `convergence`) |
 | [`src/dag_harness/cli.py`](src/dag_harness/cli.py) | `dag-harness` CLI entrypoint |
-| [`tests/test_runner.py`](tests/test_runner.py) | `unittest` suite covering validation, semantics, and all examples |
+| [`docs/extensibility.md`](docs/extensibility.md) | Guide to custom steps, data contracts, observers, and JSON exports |
+| [`tests/test_runner.py`](tests/test_runner.py) | `unittest` suite covering validation, contracts, observers, and all examples |
 
 ## License
 

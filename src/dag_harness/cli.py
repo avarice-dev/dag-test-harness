@@ -60,6 +60,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to write per-step JSONL execution trace",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="Emit the final RunReport as JSON to stdout",
+    )
     args = parser.parse_args(argv)
 
     if args.list:
@@ -86,15 +92,18 @@ def main(argv: list[str] | None = None) -> int:
         trace_path=args.trace,
     )
 
-    print(
-        f"Example: {args.example} | Scenario: {scenario_name} | "
-        f"Overall: {report.overall_outcome.value.upper()}"
-    )
-    print("-" * 82)
-    for sid in report.execution_order:
-        res = report.results[sid]
-        print(f"  {sid:<22} {res.outcome.value.upper():<8} {res.summary}")
-    print("-" * 82)
+    if args.emit_json:
+        print(report.to_json(indent=2))
+    else:
+        print(
+            f"Example: {args.example} | Scenario: {scenario_name} | "
+            f"Overall: {report.overall_outcome.value.upper()}"
+        )
+        print("-" * 82)
+        for sid in report.execution_order:
+            res = report.results[sid]
+            print(f"  {sid:<22} {res.outcome.value.upper():<8} {res.summary}")
+        print("-" * 82)
 
     if report.overall_outcome in (Outcome.FAIL, Outcome.ERROR):
         return 1

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
+
+REPORT_SCHEMA_VERSION = "1"
 
 
 class Outcome(str, Enum):
@@ -16,7 +20,7 @@ class Outcome(str, Enum):
             steps by default, and surfaces in the final report.
     - FAIL: Hard test/assertion failure. Blocks normal downstream steps.
     - SKIPPED: Step did not run (gate predicate returned False or upstream failed).
-    - ERROR: Unhandled exception during step execution. Blocks normal downstream steps.
+    - ERROR: Unhandled exception or contract violation. Blocks normal downstream steps.
     """
 
     PASS = "pass"
@@ -103,12 +107,25 @@ class Step:
     always_run: bool = False
     # If True, skip this step when any direct dependency was SKIPPED (unless always_run=True).
     skip_on_upstream_skip: bool = False
+    # Data contract: keys guaranteed in StepResult.data on PASS/INFO outcomes.
+    produces: tuple[str, ...] = ()
+    # Data contract: (upstream_step_id, key) pairs this step expects from ancestors.
+    consumes: tuple[tuple[str, str], ...] = ()
+
+
+class RunObserver(Protocol):
+    """Extension hook for live progress, metrics, or custom persistence."""
+
+    def on_step_start(self, step: Step) -> None: ...
+
+    def on_step_end(self, step: Step, result: StepResult) -> None: ...
 
 
 @dataclass(frozen=True)
 class RunReport:
     results: Mapping[str, StepResult]
     execution_order: tuple[str, ...]
+    schema_version: str = REPORT_SCHEMA_VERSION
 
     @property
     def overall_outcome(self) -> Outcome:
@@ -125,7 +142,14 @@ class RunReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": self.schema_version,
             "overall_outcome": self.overall_outcome.value,
             "execution_order": list(self.execution_order),
             "steps": {sid: self.results[sid].to_dict() for sid in self.execution_order},
         }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
+
+    def write_json(self, path: Path, *, indent: int | None = 2) -> None:
+        path.write_text(self.to_json(indent=indent) + "\n", encoding="utf-8")
