@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 from .models import Outcome, RunContext, RunObserver, RunReport, Step, StepResult
 
@@ -25,7 +25,7 @@ class JsonlTraceObserver:
         self._lock = threading.Lock()
         self._fh: Any = None
 
-    def __enter__(self) -> JsonlTraceObserver:
+    def __enter__(self) -> Self:
         self._fh = self._path.open("w", encoding="utf-8")
         return self
 
