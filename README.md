@@ -29,6 +29,44 @@ Three different domains modeled on the exact same `GraphRunner`:
 | `release` | `examples/release_pipeline.py` | CI/CD release validation: lint/typecheck → parallel unit, integration, and security scan (`INFO` advisory) → build → conditional staging deploy → smoke test (`skip_on_upstream_skip`, retries) → always-run summary report |
 | `data` | `examples/data_pipeline.py` | Data quality pipeline: fetch batch → schema validation → conditional backfill (`INFO`) → parallel freshness & distribution drift checks (`INFO` vs `FAIL`) → dataset publish → always-run staging cleanup |
 
+### Example DAG Shapes
+
+**`device` (`examples/device_validation.py`)**
+```text
+probe_device
+ ├──> upgrade_os   (when os_action == "upgrade", max_attempts=2)
+ └──> downgrade_os (when os_action == "downgrade", max_attempts=2, may return INFO)
+        └──> verify_os_ready (max_attempts=2)
+               └──> deploy_software
+                      ├──> check_functional
+                      └──> check_telemetry (may return INFO)
+                             └──> collect_diagnostics (always_run, when fail or info)
+                                    └──> teardown_device (always_run)
+```
+
+**`release` (`examples/release_pipeline.py`)**
+```text
+lint_and_typecheck
+ ├──> unit_tests
+ ├──> integration_tests
+ └──> security_scan (may return INFO advisory)
+        └──> build_artifact
+               └──> deploy_staging (when deploy_staging=True)
+                      └──> smoke_test (skip_on_upstream_skip, max_attempts=2)
+                             └──> publish_summary (always_run)
+```
+
+**`data` (`examples/data_pipeline.py`)**
+```text
+fetch_batch
+ └──> validate_schema
+        └──> backfill_missing (when missing_rows > 0, returns INFO)
+               ├──> check_freshness
+               └──> check_distribution (INFO on soft drift, FAIL on hard breach)
+                      └──> publish_dataset
+                             └──> cleanup_staging (always_run)
+```
+
 ## Quick Start
 
 ```bash
