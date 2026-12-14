@@ -140,6 +140,50 @@ class TestContractsObserversAndJson(unittest.TestCase):
         self.assertIn("[SKIPPED] publish_warehouse", annotated)
         self.assertIn("[PASS] quarantine_batch", annotated)
 
+    def test_inter_step_json_artifacts_and_from_json(self) -> None:
+        def produce_step(_: RunContext) -> StepResult:
+            return StepResult.from_json(
+                Outcome.PASS,
+                '{"host": "dut-01", "metrics": {"temp_c": 42}}',
+                summary="parsed tool JSON",
+            )
+
+        def consume_step(ctx: RunContext) -> StepResult:
+            artifact = ctx.artifact_path("probe")
+            assert artifact is not None and artifact.is_file()
+            payload = ctx.read_json("probe")
+            return StepResult(
+                Outcome.PASS,
+                summary=f"read {payload['host']}",
+                data={"temp_c": payload["metrics"]["temp_c"]},
+            )
+
+        runner = GraphRunner([
+            Step(id="probe", produces=("host", "metrics"), run=produce_step),
+            Step(
+                id="analyze",
+                needs=("probe",),
+                consumes=(("probe", "host"), ("probe", "metrics")),
+                run=consume_step,
+            ),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            art_dir = Path(tmp) / "artifacts"
+            report = runner.run(artifact_dir=art_dir)
+            self.assertEqual(report.overall_outcome, Outcome.PASS)
+            self.assertEqual(report.results["analyze"].data["temp_c"], 42)
+            self.assertTrue((art_dir / "probe.json").is_file())
+            self.assertTrue((art_dir / "analyze.json").is_file())
+
+    def test_unserializable_json_artifact_becomes_error(self) -> None:
+        runner = GraphRunner([
+            Step(id="bad", run=lambda _: StepResult(Outcome.PASS, data={"bad": object()})),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            report = runner.run(artifact_dir=Path(tmp))
+            self.assertEqual(report.results["bad"].outcome, Outcome.ERROR)
+            self.assertIn("JSON artifact serialization failed", report.results["bad"].summary)
+
 
 class TestRunnerSemantics(unittest.TestCase):
     def test_info_does_not_block_downstream_and_surfaces_overall(self) -> None:

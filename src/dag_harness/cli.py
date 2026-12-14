@@ -61,6 +61,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to write per-step JSONL execution trace",
     )
     parser.add_argument(
+        "--artifacts",
+        type=Path,
+        default=None,
+        help="Optional directory to persist each step's JSON payload (<step_id>.json)",
+    )
+    parser.add_argument(
         "--graph",
         action="store_true",
         help="Render the DAG topology for the selected example to the terminal and exit",
@@ -99,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         params=scenarios[scenario_name],
         max_workers=args.workers,
         trace_path=args.trace,
+        artifact_dir=args.artifacts,
     )
 
     if args.emit_json:

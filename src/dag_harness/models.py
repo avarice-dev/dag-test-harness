@@ -46,6 +46,26 @@ class StepResult:
         # Freeze shallow dict view so downstream steps cannot mutate upstream outputs.
         object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
 
+    @classmethod
+    def from_json(
+        cls,
+        outcome: Outcome,
+        source: str | Path,
+        summary: str = "",
+    ) -> StepResult:
+        """Build a StepResult by parsing a JSON string or JSON file path.
+
+        If the parsed JSON is an object, its keys become `data` directly;
+        otherwise it is stored under `data={"value": parsed}`.
+        """
+        raw = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
+        parsed = json.loads(raw)
+        data = parsed if isinstance(parsed, dict) else {"value": parsed}
+        return cls(outcome=outcome, summary=summary, data=data)
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        return json.dumps(dict(self.data), indent=indent)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "outcome": self.outcome.value,
@@ -57,19 +77,38 @@ class StepResult:
 
 
 class RunContext:
-    """Read-only view of run parameters and completed upstream step results."""
+    """Read-only view of run parameters, upstream results, and JSON artifacts."""
 
     def __init__(
         self,
         params: Mapping[str, Any] | None = None,
         results: Mapping[str, StepResult] | None = None,
+        artifact_dir: Path | None = None,
     ) -> None:
         self._params = MappingProxyType(dict(params or {}))
         self._results: dict[str, StepResult] = dict(results or {})
+        self._artifact_dir = artifact_dir
 
     @property
     def params(self) -> Mapping[str, Any]:
         return self._params
+
+    @property
+    def artifact_dir(self) -> Path | None:
+        return self._artifact_dir
+
+    def artifact_path(self, step_id: str) -> Path | None:
+        """Return the persisted JSON artifact path for `step_id`, if artifact_dir is set."""
+        if self._artifact_dir is None:
+            return None
+        return self._artifact_dir / f"{step_id}.json"
+
+    def read_json(self, step_id: str) -> dict[str, Any]:
+        """Return an upstream step's JSON payload (from disk if persisted, else JSON round-trip)."""
+        path = self.artifact_path(step_id)
+        if path is not None and path.is_file():
+            return dict(json.loads(path.read_text(encoding="utf-8")))
+        return dict(json.loads(self._results[step_id].to_json()))
 
     def result(self, step_id: str) -> StepResult:
         return self._results[step_id]
@@ -91,7 +130,11 @@ class RunContext:
 
     def snapshot(self) -> RunContext:
         """Return an isolated read-only snapshot for safe concurrent step reads."""
-        return RunContext(params=self._params, results=self._results)
+        return RunContext(
+            params=self._params,
+            results=self._results,
+            artifact_dir=self._artifact_dir,
+        )
 
 
 @dataclass(frozen=True)

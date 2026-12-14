@@ -146,11 +146,19 @@ class GraphRunner:
         *,
         max_workers: int = 1,
         trace_path: Path | None = None,
+        artifact_dir: Path | None = None,
         observers: Sequence[RunObserver] = (),
     ) -> RunReport:
-        """Execute the DAG. Set max_workers > 1 to run independent steps in parallel."""
+        """Execute the DAG.
+
+        Set `max_workers > 1` to run independent steps in parallel.
+        Set `artifact_dir` to persist each step's `data` as `<artifact_dir>/<step_id>.json`
+        for downstream steps or external tools to consume.
+        """
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
+        if artifact_dir is not None:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
 
         sorter = self._build_sorter()
         sorter.prepare()
@@ -173,7 +181,10 @@ class GraphRunner:
                         step = self._steps[sid]
                         self._notify_start(active_observers, step)
                         res, is_blocked = self._execute_step(
-                            step, RunContext(params, results), blocked_steps
+                            step,
+                            RunContext(params, results, artifact_dir=artifact_dir),
+                            blocked_steps,
+                            artifact_dir,
                         )
                         results[sid] = res
                         if is_blocked:
@@ -182,7 +193,7 @@ class GraphRunner:
                         self._notify_end(active_observers, step, res)
                         sorter.done(sid)
                 else:
-                    snapshot = RunContext(params, results).snapshot()
+                    snapshot = RunContext(params, results, artifact_dir=artifact_dir).snapshot()
                     blocked_snapshot = frozenset(blocked_steps)
                     with ThreadPoolExecutor(max_workers=min(max_workers, len(ready))) as pool:
                         futures = {}
@@ -190,7 +201,13 @@ class GraphRunner:
                             step = self._steps[sid]
                             self._notify_start(active_observers, step)
                             futures[
-                                pool.submit(self._execute_step, step, snapshot, blocked_snapshot)
+                                pool.submit(
+                                    self._execute_step,
+                                    step,
+                                    snapshot,
+                                    blocked_snapshot,
+                                    artifact_dir,
+                                )
                             ] = sid
                         for fut in as_completed(futures):
                             sid = futures[fut]
@@ -213,6 +230,7 @@ class GraphRunner:
         step: Step,
         ctx: RunContext,
         blocked_steps: set[str] | frozenset[str],
+        artifact_dir: Path | None,
     ) -> tuple[StepResult, bool]:
         # 1. Upstream blocking/skip propagation (transitive for failures, direct for gate skips)
         if not step.always_run:
@@ -280,6 +298,16 @@ class GraphRunner:
                         summary=f"Contract violation: missing required output key(s): {', '.join(missing)}",
                         data=res.data,
                     )
+            if artifact_dir is not None and res.outcome != Outcome.SKIPPED:
+                try:
+                    payload = res.to_json(indent=2) + "\n"
+                except (TypeError, ValueError) as exc:
+                    res = StepResult(
+                        outcome=Outcome.ERROR,
+                        summary=f"JSON artifact serialization failed: {exc}",
+                    )
+                else:
+                    (artifact_dir / f"{step.id}.json").write_text(payload, encoding="utf-8")
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             last_result = StepResult(
                 outcome=res.outcome,

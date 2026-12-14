@@ -131,7 +131,7 @@ Layer 4
 ```text
 usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
                    [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
-                   [--graph] [--json]
+                   [--artifacts ARTIFACTS] [--graph] [--json]
 
 Run example graphlib-based DAG test pipelines.
 
@@ -145,6 +145,9 @@ options:
   --workers WORKERS     Max concurrent workers for independent stages
                         (default: 1)
   --trace TRACE         Optional path to write per-step JSONL execution trace
+  --artifacts ARTIFACTS
+                        Optional directory to persist each step's JSON payload
+                        (<step_id>.json)
   --graph               Render the DAG topology for the selected example to
                         the terminal and exit
   --json                Emit the final RunReport as JSON to stdout

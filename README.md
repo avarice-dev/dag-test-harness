@@ -47,7 +47,7 @@ report = runner.run(max_workers=2)
 print(report.overall_outcome)  # Outcome.INFO
 ```
 
-Also included: single-step retries (`max_attempts`), bounded multi-step sub-DAG loops (`loop_step`), pluggable `RunObserver` hooks (`JsonlTraceObserver`), and versioned JSON reports (`report.to_json()`). See [docs/extensibility.md](docs/extensibility.md) for details.
+Also included: single-step retries (`max_attempts`), bounded multi-step sub-DAG loops (`loop_step`), inter-step JSON payloads (`StepResult.from_json`, `ctx.read_json`, `artifact_dir`), pluggable `RunObserver` hooks (`JsonlTraceObserver`), and versioned JSON reports (`report.to_json()`). See [docs/extensibility.md](docs/extensibility.md) for details.
 
 ## Quick Start
 
@@ -93,7 +93,7 @@ Layer 4
 ```text
 usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
                    [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
-                   [--graph] [--json]
+                   [--artifacts ARTIFACTS] [--graph] [--json]
 ```
 
 Pass `--help` for option descriptions or see [docs/examples.md](docs/examples.md#cli-reference).

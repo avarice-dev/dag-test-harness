@@ -64,9 +64,35 @@ report = runner.run(observers=[ConsoleObserver()])
 
 For append-only JSONL traces, use the built-in `JsonlTraceObserver(Path(...))` or pass `trace_path=Path(...)` directly to `runner.run(...)`.
 
-## 4. Export Structured JSON
+## 4. Inter-Step JSON Payloads and Exports
 
-Both the static graph topology and the final run report serialize cleanly to JSON:
+Steps can produce and consume structured JSON directly (in memory or persisted on disk for external CLI tools and post-mortem debugging):
+
+- **Produce JSON from external tools or files**: `StepResult.from_json(Outcome.PASS, stdout_or_path, summary=...)` parses a JSON string or file path into `StepResult.data`.
+- **Persist per-step JSON artifacts**: pass `artifact_dir=Path("artifacts")` to `runner.run(...)` (or `--artifacts` on the CLI). Every non-skipped step's `data` is validated as JSON-serializable and written to `<artifact_dir>/<step_id>.json` (non-serializable values fail fast as `Outcome.ERROR`).
+- **Consume upstream JSON**: downstream steps read `ctx.read_json("upstream_id")` (reads the persisted JSON file when `artifact_dir` is set, or round-trips JSON in memory) or pass `ctx.artifact_path("upstream_id")` directly to a subprocess.
+
+```python
+from pathlib import Path
+from dag_harness import GraphRunner, Outcome, RunContext, Step, StepResult
+
+def probe(_: RunContext) -> StepResult:
+    # e.g., stdout from an external CLI probe
+    return StepResult.from_json(Outcome.PASS, '{"target": "node-1", "score": 98}')
+
+def verify(ctx: RunContext) -> StepResult:
+    payload = ctx.read_json("probe")
+    json_file = ctx.artifact_path("probe")  # <artifact_dir>/probe.json when set
+    return StepResult(Outcome.PASS, f"verified {payload['target']} from {json_file}")
+
+runner = GraphRunner([
+    Step(id="probe", produces=("target", "score"), run=probe),
+    Step(id="verify", needs=("probe",), consumes=(("probe", "target"),), run=verify),
+])
+report = runner.run(artifact_dir=Path("/tmp/run-artifacts"))
+```
+
+Both the static graph topology and the final run report also serialize cleanly:
 
 - **Terminal graph rendering**: `print(runner.render_graph())` prints the layered static DAG topology (with parallel frontier counts, gates, retries, and `produces`/`consumes` tags); `print(runner.render_graph(report))` overlays each step's `[PASS]`/`[INFO]`/`[FAIL]`/`[SKIPPED]`/`[ERROR]` outcome and duration.
 - **Graph topology**: `runner.to_dict()` exports every step's `id`, `needs`, flags, `produces`, and `consumes` (useful for external visualizers, docs generation, or CI diffing).
