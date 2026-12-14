@@ -4,14 +4,8 @@
 
 | Document | What it covers |
 |---|---|
-| [`extensibility.md`](extensibility.md) | Defining custom steps, static/runtime `produces`/`consumes` contracts, control-flow patterns (`when`, `skip_on_upstream_skip`, `always_run`, `loop_step`), `RunObserver` hooks, inter-step JSON artifacts, and composing a custom suite |
-| [`examples.md`](examples.md) | ASCII DAG diagrams for all four reference topologies (`device`, `release`, `data`, `convergence`), a custom-suite JSON walkthrough, and the full `dag-harness` CLI reference |
+| [Build Your Own Suite](your-own-suite.md) | Python factory walkthrough with inter-step JSON and output for both graph modes |
+| [Reference Examples](examples.md) | Topologies and commands for the four bundled suites |
+| [CLI Reference](cli.md) | Flags, modes, and exit codes |
+| [Extension Guide](extensibility.md) | Step contracts, control flow, observers, artifacts, and report schema |
 | [`../README.md`](../README.md) | Project overview, `Outcome` semantics, minimal Python snippet, and quick start |
-
-## Running Locally
-
-```bash
-uv run dag-harness --list
-uv run dag-harness --example data --graph
-uv run python -m unittest discover -s tests -v
-```

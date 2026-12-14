@@ -87,25 +87,7 @@ Steps can produce and consume structured JSON directly (in memory or persisted o
 - **Publish final payloads.** Each non-skipped top-level step publishes its final serializable payload atomically. Serialization errors become `ERROR` and are eligible for configured retries. Publication errors become `ERROR` without calling the step again. Inner loops continue to expose their results in the loop report.
 - **Consume upstream JSON**: downstream steps read `ctx.read_json("upstream_id")` (reads the current run's persisted JSON when available, or round-trips a completed step's data in memory) or pass `ctx.artifact_path("upstream_id")` directly to a subprocess.
 
-```python
-from pathlib import Path
-from dag_harness import GraphRunner, Outcome, RunContext, Step, StepResult
-
-def probe(_: RunContext) -> StepResult:
-    # e.g., stdout from an external CLI probe
-    return StepResult.from_json(Outcome.PASS, '{"target": "node-1", "score": 98}')
-
-def verify(ctx: RunContext) -> StepResult:
-    payload = ctx.read_json("probe")
-    json_file = ctx.artifact_path("probe")  # <run directory>/probe.json when set
-    return StepResult(Outcome.PASS, f"verified {payload['target']} from {json_file}")
-
-runner = GraphRunner([
-    Step(id="probe", produces=("target", "score"), run=probe),
-    Step(id="verify", needs=("probe",), consumes=(("probe", "target"),), run=verify),
-])
-report = runner.run(artifact_dir=Path("/tmp/run-artifacts"))
-```
+See [Build Your Own Suite](your-own-suite.md#define-an-importable-factory) for runnable producer and consumer code.
 
 Both the static graph topology and the final run report also serialize cleanly:
 
@@ -129,23 +111,6 @@ for line in format_skips(report.to_dict()):
     print(line)
 ```
 
-## 5. Compose and Run a Custom Suite
+## 5. Test a Step Group
 
-The runnable [JSON suite](../src/dag_harness/examples/json_suite.py) composes two instances of the same probe group. Each receives a target ID and a callable that returns JSON. The probe uses `StepResult.from_json()` and declares its output keys. Its validator declares the dependency and uses `ctx.read_json()`. The summary consumes the successful validation outputs and depends on both branches and the delivery gate.
-
-Use the same factory from Python or the CLI. In your own package, export a zero-argument function returning a `GraphRunner` and substitute its import path for `dag_harness.examples.json_suite:build_runner`. Pass runtime configuration through the JSON object file accepted by `--params`. The example accepts `limit` and `publish`.
-
-```python
-from dag_harness.examples.json_suite import build_runner
-
-report = build_runner().run(
-    params={"limit": 50}, max_workers=2, context_scope="ancestors", include_attempts=True,
-)
-```
-
-```sh
-uv run dag-harness --factory dag_harness.examples.json_suite:build_runner \
-  --workers 2 --context-scope ancestors --artifacts artifacts --graph-after --attempts
-```
-
-For a unit test of one probe group, build `GraphRunner(probe_steps("east", fake_probe))` and supply a fake returning `'{"target":"east","metrics":{"temperature":42}}'`. Verify the validator's result and payload without starting a real client.
+To test a probe group from the [JSON suite](../src/dag_harness/examples/json_suite.py), build `GraphRunner(probe_steps("east", fake_probe))` and supply a fake returning `'{"target":"east","metrics":{"temperature":42}}'`. Verify the validator's result and payload without starting a real client.
