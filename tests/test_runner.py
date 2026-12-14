@@ -172,8 +172,10 @@ class TestContractsObserversAndJson(unittest.TestCase):
             report = runner.run(artifact_dir=art_dir)
             self.assertEqual(report.overall_outcome, Outcome.PASS)
             self.assertEqual(report.results["analyze"].data["temp_c"], 42)
-            self.assertTrue((art_dir / "probe.json").is_file())
-            self.assertTrue((art_dir / "analyze.json").is_file())
+            self.assertIsNotNone(report.artifact_dir)
+            self.assertEqual(report.artifact_dir.parent, art_dir)
+            self.assertTrue((report.artifact_dir / "probe.json").is_file())
+            self.assertTrue((report.artifact_dir / "analyze.json").is_file())
 
     def test_unserializable_json_artifact_becomes_error(self) -> None:
         runner = GraphRunner([

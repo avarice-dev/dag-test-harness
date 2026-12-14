@@ -124,42 +124,33 @@ Layer 4
         needs: publish_warehouse, quarantine_batch
 ```
 
+## Custom Suite with JSON Artifacts
+
+The [JSON suite](../src/dag_harness/examples/json_suite.py) loads two JSON probes, validates their outputs, retries delivery through a bounded loop, and collects available readings in an always-run summary.
+
+```sh
+uv run dag-harness --factory dag_harness.examples.json_suite:build_runner \
+  --workers 2 --context-scope ancestors --artifacts artifacts --attempts --graph-after
+```
+
+The default run reports INFO after delivery recovers on the second iteration. The command prints the run's artifact directory, loop attempts, and annotated graph. Pass `--params` with a JSON object file such as `{"publish": false}` to see a gate skip and its structured reason. Use `--json` in place of `--graph-after` to export the report.
+
 ## CLI Reference
 
-`uv run dag-harness --help`:
+| Option | Behavior |
+|---|---|
+| `--list` | List the four built-in examples and their scenarios. |
+| `--example NAME` | Select `device`, `release`, `data`, or `convergence`. The default is `device`. |
+| `--scenario NAME` | Choose a preset for the selected built-in example. |
+| `--factory MODULE:CALLABLE` | Load a custom suite through an importable zero-argument factory. |
+| `--params PATH` | Pass a UTF-8 JSON object to a custom suite as run parameters. |
+| `--workers N` | Set the worker limit. The default is one. |
+| `--context-scope {completed,ancestors}` | Preserve completed-batch visibility or restrict results to ancestors and enable continuous scheduling with multiple workers. |
+| `--trace PATH` | Write a JSONL record per completed top-level step. |
+| `--artifacts PATH` | Create a run-specific child of this directory for per-step JSON payloads. |
+| `--graph` | Render the topology and exit without running steps. |
+| `--graph-after` | Run and render the outcome-annotated graph. |
+| `--json` | Emit the completed run report to stdout and route printed suite progress to stderr. |
+| `--attempts` | Include attempt history in JSON or display retries and nested attempts in the human-readable summary. |
 
-```text
-usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
-                   [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
-                   [--artifacts ARTIFACTS] [--graph] [--json]
-
-Run example graphlib-based DAG test pipelines.
-
-options:
-  -h, --help            show this help message and exit
-  --list                List available examples and scenarios and exit
-  --example {convergence,data,device,release}
-                        Example pipeline to run (default: device)
-  --scenario SCENARIO   Preset scenario for the selected example (defaults to
-                        each example's showcase scenario)
-  --workers WORKERS     Max concurrent workers for independent stages
-                        (default: 1)
-  --trace TRACE         Optional path to write per-step JSONL execution trace
-  --artifacts ARTIFACTS
-                        Optional directory to persist each step's JSON payload
-                        (<step_id>.json)
-  --graph               Render the DAG topology for the selected example to
-                        the terminal and exit
-  --json                Emit the final RunReport as JSON to stdout
-```
-
-`uv run dag-harness --list`:
-
-```text
-  convergence  scenarios: exhausted, first_try, healed*
-  data         scenarios: clean, corrupt, drift*
-  device       scenarios: downgrade, fail, happy, info, upgrade*
-  release      scenarios: advisory*, dry_run, fail, promote
-```
-
-Exit code is `0` for `PASS`, `INFO`, and `SKIPPED`, and `1` for `FAIL` or `ERROR`.
+Use either `--example` or `--factory`. The output options `--graph`, `--graph-after`, and `--json` are mutually exclusive. Exit code is `0` for PASS, INFO, and SKIPPED, `1` for FAIL or ERROR, and `2` for usage and factory loading errors.

@@ -3,14 +3,32 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextlib import ExitStack
+from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from tempfile import mkdtemp
 from types import MappingProxyType
 from typing import Any, Self
 
-from .models import Outcome, RunContext, RunObserver, RunReport, Step, StepResult
+from ._artifacts import artifact_names, publish_artifact
+from .models import (
+    ContextScope,
+    Outcome,
+    RunContext,
+    RunEvent,
+    RunObserver,
+    RunReport,
+    SkipReason,
+    Step,
+    StepResult,
+    _AncestorResults,
+    _CompletedStep,
+    _RunFrame,
+)
 from .render import render_graph
 
 
@@ -45,6 +63,30 @@ class JsonlTraceObserver:
         with self._lock:
             self._fh.write(json.dumps(record) + "\n")
             self._fh.flush()
+
+
+class _RunEvents:
+    def __init__(
+        self, callback: Callable[[RunEvent], None] | None, include_attempts: bool
+    ) -> None:
+        self.callback = callback
+        self.history: list[RunEvent] | None = [] if include_attempts else None
+        self.error: Exception | None = None
+        self.lock = threading.Lock()
+
+    def emit(self, event: RunEvent) -> None:
+        with self.lock:
+            if self.history is not None and event.kind == "attempt_finished":
+                self.history.append(event)
+            callback = self.callback
+        if callback is not None:
+            try:
+                callback(event)
+            except Exception as exc:
+                with self.lock:
+                    if self.error is None:
+                        self.error = exc
+                        self.callback = None
 
 
 class GraphRunner:
@@ -118,6 +160,8 @@ class GraphRunner:
         # Validate static data contracts (`consumes` must reference a strict ancestor
         # and, if that ancestor declares `produces`, the key must be declared there).
         for step in self._steps.values():
+            if not step.consumes:
+                continue
             anc = self.ancestors(step.id)
             for src_id, key in step.consumes:
                 if src_id not in self._steps:
@@ -148,89 +192,140 @@ class GraphRunner:
         trace_path: Path | None = None,
         artifact_dir: Path | None = None,
         observers: Sequence[RunObserver] = (),
+        on_event: Callable[[RunEvent], None] | None = None,
+        include_attempts: bool = False,
+        context_scope: ContextScope = "completed",
     ) -> RunReport:
-        """Execute the DAG.
+        """Execute the DAG, optionally recording events and run-scoped artifacts.
 
-        Set `max_workers > 1` to run independent steps in parallel.
-        Set `artifact_dir` to persist each step's `data` as `<artifact_dir>/<step_id>.json`
-        for downstream steps or external tools to consume.
+        With multiple workers, ancestor scope releases dependents as their own
+        prerequisites finish. Completed scope preserves the original batch behavior.
         """
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
+        if context_scope not in ("completed", "ancestors"):
+            raise ValueError("context_scope must be 'completed' or 'ancestors'")
         if artifact_dir is not None:
             artifact_dir.mkdir(parents=True, exist_ok=True)
+            artifact_dir = Path(mkdtemp(prefix="run-", dir=artifact_dir))
 
+        events = _RunEvents(on_event, include_attempts) if on_event is not None or include_attempts else None
+        frame = _RunFrame(scope=context_scope, emit=events.emit if events is not None else None)
+        with ExitStack() as stack:
+            active_observers = list(observers)
+            if trace_path is not None:
+                active_observers.append(stack.enter_context(JsonlTraceObserver(trace_path)))
+            report = self._run(
+                params, max_workers, frame, artifact_dir=artifact_dir, observers=active_observers
+            )
+        if events is not None:
+            if events.error is not None:
+                raise events.error
+            if events.history is not None:
+                report = replace(report, attempt_history=tuple(events.history))
+        return report
+
+    def _run(
+        self,
+        params: Mapping[str, Any] | None,
+        max_workers: int,
+        frame: _RunFrame,
+        *,
+        artifact_dir: Path | None = None,
+        observers: Sequence[RunObserver] = (),
+    ) -> RunReport:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
         sorter = self._build_sorter()
         sorter.prepare()
-
         results: dict[str, StepResult] = {}
+        completed: dict[str, _CompletedStep] = {}
         blocked_steps: set[str] = set()
         order: list[str] = []
+        filenames = artifact_names(self._steps) if artifact_dir is not None else None
 
-        trace_obs = JsonlTraceObserver(trace_path) if trace_path else None
-        active_observers: list[RunObserver] = list(observers)
-        if trace_obs is not None:
-            trace_obs.__enter__()
-            active_observers.append(trace_obs)
+        def context(step_id: str | None = None) -> RunContext:
+            visible: Mapping[str, StepResult] = results
+            if frame.scope == "ancestors":
+                assert step_id is not None
+                visible = _AncestorResults({
+                    dep: completed[dep] for dep in self._steps[step_id].needs
+                })
+            return RunContext(
+                params, visible, artifact_dir, _artifact_names=filenames, _frame=frame
+            )
 
-        try:
+        def finish(step: Step, execution: tuple[StepResult, bool]) -> None:
+            result, is_blocked = execution
+            results[step.id] = result
+            if frame.scope == "ancestors":
+                completed[step.id] = _CompletedStep(
+                    result, {dep: completed[dep] for dep in step.needs}
+                )
+            if is_blocked:
+                blocked_steps.add(step.id)
+            order.append(step.id)
+            self._notify_end(observers, step, result)
+            sorter.done(step.id)
+
+        if frame.scope == "ancestors" and max_workers > 1:
+            ready = deque(sorter.get_ready())
+            pending: dict[Future[tuple[StepResult, bool]], Step] = {}
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                while ready or pending:
+                    while ready and len(pending) < max_workers:
+                        step = self._steps[ready.popleft()]
+                        self._notify_start(observers, step)
+                        blocked = frozenset(dep for dep in step.needs if dep in blocked_steps)
+                        future = pool.submit(self._execute_step, step, context(step.id), blocked)
+                        pending[future] = step
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        finish(pending.pop(future), future.result())
+                    ready.extend(sorter.get_ready())
+        else:
             while sorter.is_active():
-                ready = sorter.get_ready()
-                if max_workers == 1 or len(ready) == 1:
-                    for sid in ready:
+                batch = sorter.get_ready()
+                if max_workers == 1 or len(batch) == 1:
+                    for sid in batch:
                         step = self._steps[sid]
-                        self._notify_start(active_observers, step)
-                        res, is_blocked = self._execute_step(
-                            step,
-                            RunContext(params, results, artifact_dir=artifact_dir),
-                            blocked_steps,
-                            artifact_dir,
-                        )
-                        results[sid] = res
-                        if is_blocked:
-                            blocked_steps.add(sid)
-                        order.append(sid)
-                        self._notify_end(active_observers, step, res)
-                        sorter.done(sid)
+                        self._notify_start(observers, step)
+                        finish(step, self._execute_step(step, context(sid), blocked_steps))
                 else:
-                    snapshot = RunContext(params, results, artifact_dir=artifact_dir).snapshot()
+                    snapshot = context()
                     blocked_snapshot = frozenset(blocked_steps)
-                    with ThreadPoolExecutor(max_workers=min(max_workers, len(ready))) as pool:
+                    with ThreadPoolExecutor(max_workers=min(max_workers, len(batch))) as pool:
                         futures = {}
-                        for sid in ready:
+                        for sid in batch:
                             step = self._steps[sid]
-                            self._notify_start(active_observers, step)
-                            futures[
-                                pool.submit(
-                                    self._execute_step,
-                                    step,
-                                    snapshot,
-                                    blocked_snapshot,
-                                    artifact_dir,
-                                )
-                            ] = sid
-                        for fut in as_completed(futures):
-                            sid = futures[fut]
-                            step = self._steps[sid]
-                            res, is_blocked = fut.result()
-                            results[sid] = res
-                            if is_blocked:
-                                blocked_steps.add(sid)
-                            order.append(sid)
-                            self._notify_end(active_observers, step, res)
-                            sorter.done(sid)
-        finally:
-            if trace_obs is not None:
-                trace_obs.__exit__(None, None, None)
+                            self._notify_start(observers, step)
+                            future = pool.submit(self._execute_step, step, snapshot, blocked_snapshot)
+                            futures[future] = step
+                        for future in as_completed(futures):
+                            finish(futures[future], future.result())
 
-        return RunReport(results=results, execution_order=tuple(order))
+        return RunReport(results=results, execution_order=tuple(order), artifact_dir=artifact_dir)
 
     def _execute_step(
         self,
         step: Step,
         ctx: RunContext,
         blocked_steps: set[str] | frozenset[str],
-        artifact_dir: Path | None,
+    ) -> tuple[StepResult, bool]:
+        result, is_blocked = self._step_result(step, ctx, blocked_steps)
+        frame = ctx._frame
+        if frame.emit is not None and frame.loop_path:
+            frame.emit(RunEvent(
+                "nested_step_finished", (*frame.loop_path, step.id), frame.loop_iterations,
+                result.outcome, result.summary, result.duration_ms,
+            ))
+        return result, is_blocked
+
+    def _step_result(
+        self,
+        step: Step,
+        ctx: RunContext,
+        blocked_steps: set[str] | frozenset[str],
     ) -> tuple[StepResult, bool]:
         # 1. Upstream blocking/skip propagation (transitive for failures, direct for gate skips)
         if not step.always_run:
@@ -241,6 +336,7 @@ class GraphRunner:
                         outcome=Outcome.SKIPPED,
                         summary=f"Skipped due to failed upstream: {', '.join(blocked)}",
                         attempts=0,
+                        skip_reason=SkipReason("upstream_blocked", tuple(blocked)),
                     ),
                     True,
                 )
@@ -252,6 +348,7 @@ class GraphRunner:
                             outcome=Outcome.SKIPPED,
                             summary=f"Skipped due to skipped upstream: {', '.join(skipped)}",
                             attempts=0,
+                            skip_reason=SkipReason("upstream_skipped", tuple(skipped)),
                         ),
                         False,
                     )
@@ -275,51 +372,57 @@ class GraphRunner:
                         outcome=Outcome.SKIPPED,
                         summary="Gate predicate returned False",
                         attempts=0,
+                        skip_reason=SkipReason("gate_false"),
                     ),
                     False,
                 )
 
-        # 3. Execute with bounded retries on blocking outcomes + runtime contract check
+        path = ctx._artifact_path(step.id)
+        frame = ctx._frame
         start = time.perf_counter()
-        last_result: StepResult | None = None
         for attempt in range(1, step.max_attempts + 1):
+            attempt_started = time.perf_counter() if frame.emit is not None else start
             try:
-                res = step.run(ctx)
-            except Exception as exc:  # noqa: BLE001 - convert arbitrary step errors to ERROR outcome
-                res = StepResult(
-                    outcome=Outcome.ERROR,
-                    summary=f"{type(exc).__name__}: {exc}",
-                )
-            if res.outcome in (Outcome.PASS, Outcome.INFO) and step.produces:
-                missing = [k for k in step.produces if k not in res.data]
+                result = step.run(ctx)
+                if not isinstance(result, StepResult):
+                    raise TypeError("Step callable must return a StepResult")
+            except Exception as exc:  # noqa: BLE001
+                result = StepResult(Outcome.ERROR, f"{type(exc).__name__}: {exc}")
+
+            if result.outcome in (Outcome.PASS, Outcome.INFO) and step.produces:
+                missing = [key for key in step.produces if key not in result.data]
                 if missing:
-                    res = StepResult(
-                        outcome=Outcome.ERROR,
-                        summary=f"Contract violation: missing required output key(s): {', '.join(missing)}",
-                        data=res.data,
+                    result = StepResult(
+                        Outcome.ERROR,
+                        f"Contract violation: missing required output key(s): {', '.join(missing)}",
+                        data=result.data,
                     )
-            if artifact_dir is not None and res.outcome != Outcome.SKIPPED:
+
+            payload = None
+            if path is not None and result.outcome != Outcome.SKIPPED:
                 try:
-                    payload = res.to_json(indent=2) + "\n"
-                except (TypeError, ValueError) as exc:
-                    res = StepResult(
-                        outcome=Outcome.ERROR,
-                        summary=f"JSON artifact serialization failed: {exc}",
-                    )
-                else:
-                    (artifact_dir / f"{step.id}.json").write_text(payload, encoding="utf-8")
-            elapsed_ms = (time.perf_counter() - start) * 1000.0
-            last_result = StepResult(
-                outcome=res.outcome,
-                summary=res.summary,
-                data=res.data,
-                attempts=attempt,
-                duration_ms=elapsed_ms,
-            )
-            if not last_result.outcome.is_blocking:
-                return last_result, False
-        assert last_result is not None
-        return last_result, True
+                    payload = result.to_json(indent=2) + "\n"
+                except (TypeError, ValueError, RecursionError) as exc:
+                    result = StepResult(Outcome.ERROR, f"JSON artifact serialization failed: {exc}")
+
+            if frame.emit is not None:
+                frame.emit(RunEvent(
+                    "attempt_finished", (*frame.loop_path, step.id), frame.loop_iterations,
+                    result.outcome, result.summary, (time.perf_counter() - attempt_started) * 1000,
+                    attempt,
+                ))
+            if not result.outcome.is_blocking or attempt == step.max_attempts:
+                break
+
+        if path is not None and payload is not None:
+            try:
+                publish_artifact(path, payload)
+            except OSError as exc:
+                result = StepResult(Outcome.ERROR, f"Could not publish artifact for {step.id!r}: {exc}")
+
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        final = replace(result, attempts=attempt, duration_ms=elapsed_ms)
+        return final, final.outcome.is_blocking
 
     @staticmethod
     def _notify_start(observers: Sequence[RunObserver], step: Step) -> None:
@@ -367,7 +470,13 @@ def loop_step(
                 "max_iterations": max_iterations,
                 "prev_report": last_report,
             }
-            report = inner_runner.run(params=iter_params, max_workers=max_workers)
+            frame = ctx._frame
+            inner_frame = replace(
+                frame,
+                loop_path=(*frame.loop_path, id),
+                loop_iterations=(*frame.loop_iterations, iteration),
+            )
+            report = inner_runner._run(iter_params, max_workers, inner_frame)
             last_report = report
             history.append({"iteration": iteration, **report.to_dict()})
             if stop_fn(report):

@@ -88,15 +88,14 @@ Layer 4
         needs: publish_warehouse, quarantine_batch
 ```
 
-## CLI Help
+## Run a Custom Suite
 
-```text
-usage: dag-harness [-h] [--list] [--example {convergence,data,device,release}]
-                   [--scenario SCENARIO] [--workers WORKERS] [--trace TRACE]
-                   [--artifacts ARTIFACTS] [--graph] [--json]
+```bash
+uv run dag-harness --factory dag_harness.examples.json_suite:build_runner \
+  --workers 2 --context-scope ancestors --artifacts artifacts --attempts --graph-after
 ```
 
-Pass `--help` for option descriptions or see [docs/examples.md](docs/examples.md#cli-reference).
+The [JSON suite](docs/examples.md#custom-suite-with-json-artifacts) shows reusable step groups, persisted inter-step JSON, and retry diagnostics. See the [CLI reference](docs/examples.md#cli-reference) for all options.
 
 ## Repository Layout
 

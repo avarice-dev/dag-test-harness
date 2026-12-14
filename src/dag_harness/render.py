@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING
 
 from .models import RunReport, Step
@@ -10,17 +11,9 @@ if TYPE_CHECKING:
 
 def _compute_layers(steps: dict[str, Step]) -> list[list[str]]:
     depths: dict[str, int] = {}
-
-    def depth_of(sid: str) -> int:
-        if sid in depths:
-            return depths[sid]
-        needs = steps[sid].needs
-        d = 0 if not needs else 1 + max(depth_of(dep) for dep in needs)
-        depths[sid] = d
-        return d
-
-    for sid in steps:
-        depth_of(sid)
+    sorter = TopologicalSorter({sid: step.needs for sid, step in steps.items()})
+    for sid in sorter.static_order():
+        depths[sid] = 1 + max((depths[dep] for dep in steps[sid].needs), default=-1)
 
     max_depth = max(depths.values(), default=-1)
     layers: list[list[str]] = [[] for _ in range(max_depth + 1)]
@@ -81,6 +74,7 @@ def render_graph(runner: GraphRunner, report: RunReport | None = None) -> str:
                 badge = f"[{res.outcome.value.upper()}] "
                 timing = f" ({res.duration_ms:.1f}ms)" if res.attempts > 0 else ""
             else:
+                res = None
                 badge = ""
                 timing = ""
 
@@ -95,5 +89,10 @@ def render_graph(runner: GraphRunner, report: RunReport | None = None) -> str:
                 edges.append(f"feeds: {', '.join(children[sid])}")
             if edges:
                 lines.append(f"  {cont}   {' | '.join(edges)}")
+            if res is not None and res.skip_reason is not None:
+                reason = res.skip_reason
+                upstream = ", ".join(reason.upstream_step_ids)
+                detail = f" ({upstream})" if upstream else ""
+                lines.append(f"  {cont}   skip: {reason.code}{detail}")
 
     return "\n".join(lines)
