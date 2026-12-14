@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from dag_harness import GraphError, GraphRunner, Outcome, RunContext, Step, StepResult
+from dag_harness.sample import build_sample_runner
+
+
+class TestGraphValidation(unittest.TestCase):
+    def test_rejects_unknown_dependency(self) -> None:
+        with self.assertRaises(GraphError):
+            GraphRunner([Step(id="a", needs=("missing",), run=lambda _: StepResult(Outcome.PASS))])
+
+    def test_rejects_duplicate_step_id(self) -> None:
+        with self.assertRaises(GraphError):
+            GraphRunner([
+                Step(id="a", run=lambda _: StepResult(Outcome.PASS)),
+                Step(id="a", run=lambda _: StepResult(Outcome.PASS)),
+            ])
+
+    def test_rejects_cycle(self) -> None:
+        with self.assertRaises(GraphError):
+            GraphRunner([
+                Step(id="a", needs=("b",), run=lambda _: StepResult(Outcome.PASS)),
+                Step(id="b", needs=("a",), run=lambda _: StepResult(Outcome.PASS)),
+            ])
+
+
+class TestRunnerSemantics(unittest.TestCase):
+    def test_info_does_not_block_downstream_and_surfaces_overall(self) -> None:
+        runner = GraphRunner([
+            Step(
+                id="first",
+                run=lambda _: StepResult(Outcome.INFO, "non-fatal advisory", data={"note": "warm"}),
+            ),
+            Step(
+                id="second",
+                needs=("first",),
+                run=lambda ctx: StepResult(
+                    Outcome.PASS,
+                    f"saw {ctx.data('first', 'note')}",
+                ),
+            ),
+        ])
+        report = runner.run()
+        self.assertEqual(report.results["first"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["second"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["second"].summary, "saw warm")
+        self.assertEqual(report.overall_outcome, Outcome.INFO)
+
+    def test_fail_blocks_normal_steps_but_not_always_run_teardown(self) -> None:
+        runner = GraphRunner([
+            Step(id="prep", run=lambda _: StepResult(Outcome.FAIL, "boom")),
+            Step(id="work", needs=("prep",), run=lambda _: StepResult(Outcome.PASS)),
+            Step(
+                id="teardown",
+                needs=("work",),
+                always_run=True,
+                run=lambda ctx: StepResult(
+                    Outcome.PASS,
+                    f"cleaned up (failed={ctx.any_failed()})",
+                ),
+            ),
+        ])
+        report = runner.run()
+        self.assertEqual(report.results["prep"].outcome, Outcome.FAIL)
+        self.assertEqual(report.results["work"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["teardown"].outcome, Outcome.PASS)
+        self.assertEqual(report.overall_outcome, Outcome.FAIL)
+
+    def test_bounded_retries_recover_flaky_step(self) -> None:
+        calls = {"n": 0}
+
+        def flaky(_: RunContext) -> StepResult:
+            calls["n"] += 1
+            if calls["n"] < 2:
+                return StepResult(Outcome.FAIL, "transient hardware timeout")
+            return StepResult(Outcome.PASS, "recovered")
+
+        runner = GraphRunner([Step(id="boot", max_attempts=3, run=flaky)])
+        report = runner.run()
+        self.assertEqual(report.results["boot"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["boot"].attempts, 2)
+
+    def test_unhandled_exception_becomes_error_outcome(self) -> None:
+        def explode(_: RunContext) -> StepResult:
+            raise RuntimeError("cable unplugged")
+
+        runner = GraphRunner([Step(id="probe", run=explode)])
+        report = runner.run()
+        self.assertEqual(report.results["probe"].outcome, Outcome.ERROR)
+        self.assertIn("cable unplugged", report.results["probe"].summary)
+        self.assertEqual(report.overall_outcome, Outcome.ERROR)
+
+    def test_jsonl_trace_written(self) -> None:
+        runner = build_sample_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            report = runner.run(params={"current_os": "1.8", "target_os": "2.0"}, trace_path=trace)
+            lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(lines), len(report.execution_order))
+            self.assertEqual(lines[0]["step_id"], "probe_device")
+
+
+class TestSamplePipeline(unittest.TestCase):
+    def test_upgrade_scenario(self) -> None:
+        report = build_sample_runner().run(params={"current_os": "1.8", "target_os": "2.0"})
+        self.assertEqual(report.overall_outcome, Outcome.PASS)
+        self.assertEqual(report.results["upgrade_os"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["downgrade_os"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["collect_diagnostics"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
+
+    def test_downgrade_fallback_surfaces_info_and_collects_diagnostics(self) -> None:
+        report = build_sample_runner().run(
+            params={"current_os": "2.2", "target_os": "2.0", "downgrade_fallback": True},
+            max_workers=2,
+        )
+        self.assertEqual(report.overall_outcome, Outcome.INFO)
+        self.assertEqual(report.results["upgrade_os"].outcome, Outcome.SKIPPED)
+        self.assertEqual(report.results["downgrade_os"].outcome, Outcome.INFO)
+        self.assertEqual(report.results["collect_diagnostics"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
+
+    def test_functional_failure_collects_diagnostics_and_tears_down(self) -> None:
+        report = build_sample_runner().run(
+            params={"current_os": "2.0", "target_os": "2.0", "simulate_fail": True},
+            max_workers=2,
+        )
+        self.assertEqual(report.overall_outcome, Outcome.FAIL)
+        self.assertEqual(report.results["check_functional"].outcome, Outcome.FAIL)
+        self.assertEqual(report.results["collect_diagnostics"].outcome, Outcome.PASS)
+        self.assertEqual(report.results["teardown_device"].outcome, Outcome.PASS)
+
+
+if __name__ == "__main__":
+    unittest.main()

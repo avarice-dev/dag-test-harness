@@ -1,0 +1,17 @@
+[project]
+name = "dag-test-harness"
+version = "0.1.0"
+description = "Lightweight, general-purpose Python DAG test harness built on stdlib graphlib"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+dag-harness = "dag_harness.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dag_harness"]
